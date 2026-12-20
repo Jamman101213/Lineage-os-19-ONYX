@@ -29,6 +29,7 @@ An unofficial port of LineageOS 19 (Android 12) to the Amazon Fire HD 8 and HD 8
 | Test flash: GSI on the onyx 18.1 boot and vendor | Done: boots to setup |
 | Hardware check: display, touch, Wi-Fi, audio, camera | Done: all work (camera with a vendor fix) |
 | Fixes built into a TWRP-flashable zip (no source build) | Done: installs and boots |
+| Software updates from GitHub releases, installed from Settings | Done |
 | SELinux labels for the vendor services, enforcing mode | Not started |
 
 This port doesn't build Android from source (that needs about 300 GB). It takes the LineageOS 19.1 GSI, the onyx 18.1 kernel and vendor, builds the fixes into those images, and packs them into one zip you flash in TWRP. See [Building the flashable zip](#building-the-flashable-zip).
@@ -167,6 +168,7 @@ The zip is built from images, not from source. Inputs:
 | `boot.img` | the LineageOS 18.1 onyx 20261205 zip (stock, no Magisk) |
 | `vendor.img` | the same 18.1 zip: `vendor.new.dat.br` → brotli → sdat2img |
 | patched `TrebuchetQuickStep.apk` | [`tools/patch-trebuchet-livetile.py`](tools/patch-trebuchet-livetile.py), signed with the AOSP testkey |
+| `OnyxUpdater.apk` | [`tools/build-updater.sh`](tools/build-updater.sh), signed with the AOSP platform key (see [Software updates](#software-updates)) |
 
 Editing ext4 images needs Android 12's `e2fsck`, so the images are edited on a tablet that's running this port (rooted debugging on). The work directory needs about 4 GB free on `/data`.
 
@@ -176,13 +178,15 @@ adb shell mkdir -p /data/onyx_build
 adb push lineage-19.1-20250606-UNOFFICIAL-arm64_bvN.img /data/onyx_build/system.img
 adb push vendor.img /data/onyx_build/vendor.img
 adb push TrebuchetQuickStep.apk /data/onyx_build/
+adb push OnyxUpdater.apk /data/onyx_build/
 adb push tools/onyx-edit-images.sh /data/onyx_build/
 
 # Grow system to the 3 GiB partition and drop shared_blocks so it can be edited
 adb shell "cd /data/onyx_build && truncate -s 3221225472 system.img && resize2fs system.img && e2fsck -fy -E unshare_blocks system.img"
 
-# Build the fixes in
-adb shell sh /data/onyx_build/onyx-edit-images.sh /data/onyx_build
+# Build the fixes in. The last argument is the version the updater compares
+# against GitHub release tags: use the tag you're about to release.
+adb shell sh /data/onyx_build/onyx-edit-images.sh /data/onyx_build 1.0
 
 adb pull /data/onyx_build/system.img
 adb pull /data/onyx_build/vendor.img
@@ -197,6 +201,7 @@ python tools/make-zip.py boot.img system.img vendor.img lineage-19.1-20261220-UN
 | LineageOS version `19.1-20261220-UNOFFICIAL-onyx`, build date 2026-12-20 | system and product `build.prop` |
 | Build number ending in "Ported to Android 12 by Jammantech" (last line of About tablet) | system `build.prop` |
 | Trebuchet without the Quickstep live tile (prebuilt `oat/` removed) | system_ext |
+| "Software updates" app, and `ro.onyx.version` (the version it compares release tags against) | `/system/app/OnyxUpdater`, system `build.prop` |
 | First-boot defaults: colour saturation 1.0, animations 0.5×, applied once | `/system/etc/init/onyx.rc` and `/system/etc/onyx/firstboot.sh` |
 | Camera fix (power@1.2 manifest fragment) | vendor `etc/vintf/manifest/` |
 | App heaps 8m / 128m / 256m for 2 GB of RAM | vendor `build.prop` |
@@ -204,6 +209,31 @@ python tools/make-zip.py boot.img system.img vendor.img lineage-19.1-20261220-UN
 [`tools/make-zip.py`](tools/make-zip.py) packs the images with the installer in [`zip/`](zip/META-INF/com/google/android/update-binary). System goes in as 1 GiB parts, so the zip doesn't need ZIP64. The installer runs under TWRP's busybox, which has two limits that shaped it:
 - `head -c` fails on counts over 2 GiB, so it checks partitions with `dd`.
 - The shell does 32-bit arithmetic, so the `dd` block counts are precomputed in `sha256sums.txt`.
+
+## Software updates
+
+Settings has a **Software updates** entry on its main list, just above System. The source is in [`updater/`](updater/).
+
+- It reads the [latest release](https://github.com/Jamman101213/Lineage-os-19-ONYX/releases/latest) of this repository. If the release tag is a higher version than the installed `ro.onyx.version`, it offers the update. Tags compare as numbers, part by part: `1.1` > `1.0`, `1.10` > `1.9`, `v1.1` is the same as `1.1`, `1` is the same as `1.0`.
+- The page shows the release title and its text with GitHub's formatting (headings, bold, italic, strikethrough, lists, code, links).
+- It checks by itself once the tablet is online after boot, then every 3 hours. When an update is out it shows a notification, and tapping it opens the update page.
+- **Update now** downloads the release's first `.zip` asset to `/data/ota_package` (page shows *Installing* with a percent and a bar). Then it writes a TWRP script to `/cache/recovery/openrecoveryscript` and restarts into recovery (page shows *Flashing* with a spinner). TWRP installs the zip with no input and restarts into Android. Apps and data stay.
+- It won't start below 30 % battery unless the charger is in, or without enough free space. After the update it deletes the downloaded zip.
+
+### Publishing an update
+
+1. Build the zip as in [Building the flashable zip](#building-the-flashable-zip), passing the new version (for example `1.1`) to `onyx-edit-images.sh`. The version inside the build must match the tag, or the tablet keeps offering the same update.
+2. On GitHub, draft a release with the tag `1.1`. The title and text show on the tablet's update page, with their Markdown formatting.
+3. Attach the zip. A single file over 2 GB can't be attached, and this zip is about 1.2 GB, so it fits.
+4. Publish. Tablets see it on their next check (at most 3 hours, or straight away from Settings → Software updates).
+
+Releases marked **pre-release** or **draft** aren't offered: GitHub's "latest release" skips them.
+
+### Why it needs the platform key and TWRP
+
+- Android can't rewrite the `system` partition it's running from, and this port has no A/B slots or `update_engine`. So the install itself happens in TWRP, which must be the installed recovery.
+- To write the TWRP script and restart into recovery, the app runs as the system user. That needs it signed with the same key as the GSI's framework: the public AOSP platform test key (certificate SHA-256 `c8a2e9bc…1192ab8`, from `build/target/product/security/platform.*` in the Android source).
+- To test against a different release feed: `adb shell setprop persist.sys.onyx.updater.api <URL of a releases/latest-style JSON>`. Set it to an empty value to go back to this repository.
 
 ## Recovery
 

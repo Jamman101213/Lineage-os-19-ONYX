@@ -5,7 +5,11 @@
 # loop device and SELinux labels). tools/build-flashable-zip.sh pushes
 # the inputs and calls this script; you normally don't run it by hand.
 #
-#   sh onyx-edit-images.sh WORKDIR
+#   sh onyx-edit-images.sh WORKDIR [VERSION]
+#
+# VERSION is the updater version number (ro.onyx.version), default 1.0.
+# The "Software updates" app installs a GitHub release only if its tag
+# is a higher version than this, so bump it for every release.
 #
 # WORKDIR must contain:
 #   system.img                 the GSI, already grown to 3 GiB and with
@@ -13,9 +17,11 @@
 #   vendor.img                 the vendor from the LineageOS 18.1 onyx zip
 #   TrebuchetQuickStep.apk     launcher with the live tile off
 #                              (tools/patch-trebuchet-livetile.py)
+#   OnyxUpdater.apk            the "Software updates" app (tools/build-updater.sh)
 
 set -e
 W="$1"
+ONYX_VERSION="${2:-1.0}"
 [ -n "$W" ] && [ -d "$W" ] || { echo "usage: $0 WORKDIR"; exit 1; }
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
 cd "$W"
@@ -62,6 +68,7 @@ setp $S/build.prop ro.lineage.version "$LINEAGE_VERSION"
 setp $S/build.prop ro.modversion "$LINEAGE_VERSION"
 setp $S/build.prop ro.lineage.display.version "$LINEAGE_DISPLAY"
 setp $S/build.prop ro.lineage.device onyx
+setp $S/build.prop ro.onyx.version "$ONYX_VERSION"
 
 setp $S/system_ext/etc/build.prop ro.product.system_ext.brand "$BRAND"
 setp $S/system_ext/etc/build.prop ro.product.system_ext.manufacturer "$MANUFACTURER"
@@ -77,6 +84,15 @@ setp $S/product/etc/build.prop ro.product.build.date.utc "$BUILD_DATE_UTC"
 T=$S/system_ext/priv-app/TrebuchetQuickStep
 cat TrebuchetQuickStep.apk > $T/TrebuchetQuickStep.apk
 rm -rf $T/oat    # prebuilt odex only matches the stock APK
+
+# ---- system: "Software updates" app ------------------------------------------
+# In /system/app (not priv-app): it gets its permissions from the platform
+# signature, and Settings only shows entries from system apps.
+mkdir -p $S/app/OnyxUpdater
+cat OnyxUpdater.apk > $S/app/OnyxUpdater/OnyxUpdater.apk
+chmod 755 $S/app/OnyxUpdater
+chmod 644 $S/app/OnyxUpdater/OnyxUpdater.apk
+chcon -R u:object_r:system_file:s0 $S/app/OnyxUpdater
 
 # ---- system: one-time defaults on first boot -------------------------------
 mkdir -p $S/etc/onyx
@@ -136,4 +152,4 @@ e2fsck -fy system.img >/dev/null 2>&1 || true
 e2fsck -fn system.img
 e2fsck -fy vendor.img >/dev/null 2>&1 || true
 e2fsck -fn vendor.img
-echo "images edited"
+echo "images edited (version $ONYX_VERSION)"
