@@ -113,7 +113,55 @@ public class UpdateActivity extends Activity {
 
     // ---------------------------------------------------------------- screen states
 
+    /** Fills the "Update history" list, newest first. */
+    private void showHistory() {
+        android.widget.LinearLayout list = findViewById(R.id.history_list);
+        list.removeAllViews();
+        java.util.List<History.Item> items = History.load(this);
+        java.text.DateFormat df = java.text.DateFormat.getDateTimeInstance(
+                java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT);
+        if (items.isEmpty()) {
+            list.addView(historyRow("No updates installed yet", null));
+            return;
+        }
+        for (History.Item it : items) {
+            String title;
+            String sub = df.format(new Date(it.time));
+            if (it.ok) {
+                title = it.from.isEmpty() || it.from.equals(it.to)
+                        ? "Installed version " + it.to
+                        : "Version " + it.from + " \u2192 " + it.to;
+                sub += " \u00b7 Installed";
+            } else {
+                title = "Update to " + (it.tag.isEmpty() ? "a new version" : it.tag) + " failed";
+                sub += " \u00b7 Nothing changed" + (it.why.isEmpty() ? "" : ": " + it.why);
+            }
+            list.addView(historyRow(title, sub));
+        }
+    }
+
+    private View historyRow(String title, String sub) {
+        android.widget.LinearLayout row = new android.widget.LinearLayout(this);
+        row.setOrientation(android.widget.LinearLayout.VERTICAL);
+        int pad = Math.round(12 * getResources().getDisplayMetrics().density);
+        row.setPadding(0, pad, 0, pad);
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextSize(16);
+        t.setTextColor(mHeadline.getCurrentTextColor());
+        row.addView(t);
+        if (sub != null) {
+            TextView s2 = new TextView(this);
+            s2.setText(sub);
+            s2.setTextSize(14);
+            s2.setTextColor(mDetail.getCurrentTextColor());
+            row.addView(s2);
+        }
+        return row;
+    }
+
     private void state(String headline, CharSequence detail) {
+        showHistory();
         mHeadline.setText(headline);
         mDetail.setText(detail);
         mDetail.setVisibility(detail == null || detail.length() == 0 ? View.GONE : View.VISIBLE);
@@ -200,7 +248,9 @@ public class UpdateActivity extends Activity {
         Updates.cancelNotification(this);
         if (r != null && Updates.compareVersions(r.tag, Updates.installedVersion()) > 0) {
             showError("Update can't be installed",
-                    "Version " + r.version() + " is out, but the release has no .zip file attached.");
+                    "Version " + r.version() + " is out, but the release has no update attached: "
+                            + "it needs a .zip, or images named boot.img, vendor.img and/or "
+                            + "system.img (or system.img.00, .01, …).");
             return;
         }
         state(r == null ? "No updates published yet" : "Your tablet is up to date",
@@ -211,7 +261,9 @@ public class UpdateActivity extends Activity {
     private void showAvailable(Updates.Release r) {
         StringBuilder d = new StringBuilder();
         d.append(installedLine());
-        if (r.size > 0) d.append("\nDownload size: ").append(r.size / (1024 * 1024)).append(" MB");
+        if (r.downloadSize() > 0) {
+            d.append("\nDownload size: ").append(r.downloadSize() / (1024 * 1024)).append(" MB");
+        }
         d.append("\n\nYour tablet restarts to finish installing. Your apps and files stay.");
         state("Version " + r.version() + " is available", d);
         if (r.name != null && !r.name.trim().isEmpty() && !r.name.trim().equals(r.tag)) {
@@ -224,13 +276,18 @@ public class UpdateActivity extends Activity {
 
     // ---------------------------------------------------------------- install
     //
-    // 1. Download the release zip (Installing, percent).
-    // 2. Unpack boot, vendor and system to /data/ota_package/update and check
-    //    each against sha256sums.txt in the zip (Installing, percent).
+    // 1. Download the update (Installing, percent): either a release .zip
+    //    (this project's TWRP zip, or any zip holding correctly named images),
+    //    or images attached to the release directly. The names that count are
+    //    boot.img, vendor.img and system.img (or system.img.00, .01, …); any
+    //    of them can be left out.
+    // 2. Unpack and check them (sha256sums.txt if the zip has one, otherwise
+    //    the zip's CRC and the image headers), write the job file.
     // 3. Ask root (init service onyx_update_prepare) to put the flasher into
     //    the boot partition (Flashing, spinner), then restart normally.
-    // 4. The flasher writes and verifies the partitions with its own progress
-    //    screen and restarts into the new version. No recovery is used.
+    // 4. The flasher backs up, writes and verifies the partitions with its own
+    //    progress screen and restarts into the new version. If anything goes
+    //    wrong it restores the backup. No recovery is used.
 
     private void startInstall(Updates.Release r) {
         // Safety checks before anything is downloaded.
@@ -248,10 +305,13 @@ public class UpdateActivity extends Activity {
                     + "can't read encrypted storage. Install the zip with a recovery instead.");
             return;
         }
-        long need = Math.max(r.size, 0) + Updates.IMAGES_ESTIMATE + SPARE_BYTES;
+        // Download + unpacked images + the flasher's backup of system and vendor.
+        long need = Math.max(r.downloadSize(), 0) + Updates.IMAGES_ESTIMATE
+                + Updates.SYSTEM_PARTITION + Updates.VENDOR_PARTITION + SPARE_BYTES;
         if (Updates.ZIP.getParentFile().getUsableSpace() < need) {
             showError("Not enough storage", "The update needs " + (need / (1024 * 1024))
-                    + " MB free while it installs.");
+                    + " MB free while it installs (the download, the unpacked update, and a "
+                    + "backup of the current version in case something goes wrong).");
             return;
         }
 
@@ -269,16 +329,21 @@ public class UpdateActivity extends Activity {
             wl.acquire(60 * 60 * 1000L);
             try {
                 Updates.clearUpdate();
-                long zipSize = download(r);
-                if (mCancelled) {
-                    Updates.clearUpdate();
-                    return;
+                File dir = Updates.UPDATE_DIR;
+                if (!dir.mkdirs() && !dir.isDirectory()) throw new IOException("Couldn't create " + dir);
+                mDoneBytes = 0;
+                mTotalBytes = 0;
+                mLastPercent = -1;
+                java.util.Map<String, Long> images;
+                if (r.url != null) {
+                    long zipSize = downloadTo(r.url, r.size, Updates.ZIP, r.size + Updates.IMAGES_ESTIMATE);
+                    if (mCancelled) { Updates.clearUpdate(); return; }
+                    images = unpack(zipSize);
+                } else {
+                    images = downloadImages(r);
                 }
-                unpack(r, zipSize);
-                if (mCancelled) {
-                    Updates.clearUpdate();
-                    return;
-                }
+                if (mCancelled) { Updates.clearUpdate(); return; }
+                writeJob(r, images);
                 mUi.post(() -> {
                     button(mSecondary, null, null);
                     flashing();
@@ -333,9 +398,16 @@ public class UpdateActivity extends Activity {
         }
     }
 
-    /** Downloads the zip; returns its size. */
-    private long download(Updates.Release r) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(r.url).openConnection();
+    /**
+     * Downloads `url` to `out` (appending if `append`); returns the bytes
+     * written. `total` is the progress total to use if none is set yet.
+     */
+    private long downloadTo(String url, long expected, File out, long total) throws Exception {
+        return downloadTo(url, expected, out, total, false);
+    }
+
+    private long downloadTo(String url, long expected, File out, long total, boolean append) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setInstanceFollowRedirects(true);
         c.setConnectTimeout(20000);
         c.setReadTimeout(30000);
@@ -343,32 +415,58 @@ public class UpdateActivity extends Activity {
         try {
             int code = c.getResponseCode();
             if (code != 200) throw new IOException("Download failed: HTTP " + code);
-            long total = r.size > 0 ? r.size : c.getContentLengthLong();
-            // Unpacking writes about IMAGES_ESTIMATE more; the real figure
-            // replaces the estimate once sha256sums.txt has been read.
-            mDoneBytes = 0;
-            mLastPercent = -1;
-            mTotalBytes = total + Updates.IMAGES_ESTIMATE;
+            long size = expected > 0 ? expected : c.getContentLengthLong();
+            if (mTotalBytes <= 0) mTotalBytes = total > 0 ? total : size;
             long done = 0;
+            File part = append ? out : Updates.PARTIAL;
             try (InputStream in = c.getInputStream();
-                 OutputStream out = new FileOutputStream(Updates.PARTIAL)) {
+                 FileOutputStream o = new FileOutputStream(part, append)) {
                 byte[] buf = new byte[256 * 1024];
                 int n;
                 while ((n = in.read(buf)) > 0) {
                     if (mCancelled) return done;
-                    out.write(buf, 0, n);
+                    o.write(buf, 0, n);
                     done += n;
                     progress(n, "Downloading the update. Keep the tablet on Wi-Fi.");
                 }
+                o.getFD().sync();
             }
-            if (total > 0 && done != total) {
-                throw new IOException("Download incomplete (" + done + " of " + total + " bytes)");
+            if (size > 0 && done != size) {
+                throw new IOException("Download incomplete (" + done + " of " + size + " bytes)");
             }
-            if (!Updates.PARTIAL.renameTo(Updates.ZIP)) throw new IOException("Couldn't save the update");
+            if (!append && !Updates.PARTIAL.renameTo(out)) throw new IOException("Couldn't save the update");
             return done;
         } finally {
             c.disconnect();
         }
+    }
+
+    /** Release with images attached directly: download them into the update folder. */
+    private java.util.Map<String, Long> downloadImages(Updates.Release r) throws Exception {
+        mTotalBytes = r.downloadSize();
+        java.util.Map<String, Long> images = new java.util.LinkedHashMap<>();
+        for (String name : Updates.IMAGE_NAMES) {
+            File out = new File(Updates.UPDATE_DIR, name);
+            if (name.equals("system.img") && !r.images.containsKey(name)) {
+                // system.img.00, .01, … joined in order (TreeMap keeps them sorted).
+                long sum = 0;
+                for (java.util.Map.Entry<String, Updates.Asset> e : r.images.entrySet()) {
+                    if (!e.getKey().startsWith("system.img.")) continue;
+                    sum += downloadTo(e.getValue().url, e.getValue().size, out, 0, true);
+                    if (mCancelled) return images;
+                }
+                if (sum > 0) images.put(name, sum);
+                continue;
+            }
+            Updates.Asset a = r.images.get(name);
+            if (a == null) continue;
+            images.put(name, downloadTo(a.url, a.size, out, 0));
+            if (mCancelled) return images;
+        }
+        for (java.util.Map.Entry<String, Long> e : images.entrySet()) {
+            checkImage(new File(Updates.UPDATE_DIR, e.getKey()), e.getKey());
+        }
+        return images;
     }
 
     /** One line of sha256sums.txt: "<sha256>  <name>  <bytes>  <bs>  <count>". */
@@ -378,88 +476,147 @@ public class UpdateActivity extends Activity {
     }
 
     /**
-     * Unpacks boot.img, vendor.img and system.img (from its 1 GiB parts) into
-     * the update folder, checking each against sha256sums.txt, then writes the
-     * job file for the flasher and deletes the zip.
+     * Unpacks boot.img, vendor.img and system.img (whole, or from its parts)
+     * from the zip into the update folder and checks them; deletes the zip.
+     * Returns the images found, with their sizes.
      */
-    private void unpack(Updates.Release r, long zipSize) throws Exception {
-        File dir = Updates.UPDATE_DIR;
-        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Couldn't create " + dir);
+    private java.util.Map<String, Long> unpack(long zipSize) throws Exception {
+        java.util.Map<String, Long> images = new java.util.LinkedHashMap<>();
         try (ZipFile z = new ZipFile(Updates.ZIP)) {
-            ZipEntry sumsEntry = z.getEntry("sha256sums.txt");
-            if (sumsEntry == null || z.getEntry("boot.img") == null || z.getEntry("vendor.img") == null) {
-                throw new IOException("The release zip isn't a LineageOS onyx install zip.");
-            }
+            // sha256sums.txt (this project's zips) is used when present.
             java.util.Map<String, Sum> sums = new java.util.HashMap<>();
-            String text = Updates.readAll(z.getInputStream(sumsEntry));
-            for (String line : text.split("\n")) {
-                String[] f = line.trim().split("\\s+");
-                if (f.length >= 3) {
-                    Sum s = new Sum();
-                    s.sha = f[0].toLowerCase();
-                    s.size = Long.parseLong(f[2]);
-                    sums.put(f[1], s);
+            ZipEntry sumsEntry = z.getEntry("sha256sums.txt");
+            if (sumsEntry != null) {
+                String text = Updates.readAll(z.getInputStream(sumsEntry));
+                for (String line : text.split("\n")) {
+                    String[] f = line.trim().split("\\s+");
+                    if (f.length >= 3) {
+                        Sum s = new Sum();
+                        s.sha = f[0].toLowerCase();
+                        s.size = Long.parseLong(f[2]);
+                        sums.put(f[1], s);
+                    }
                 }
             }
-            for (String name : new String[] {"boot.img", "vendor.img", "system.img"}) {
-                if (!sums.containsKey(name)) throw new IOException("sha256sums.txt has no line for " + name);
+            // What's in the zip, by name.
+            java.util.Map<String, java.util.List<ZipEntry>> found = new java.util.LinkedHashMap<>();
+            long total = 0;
+            for (String name : Updates.IMAGE_NAMES) {
+                java.util.List<ZipEntry> parts = new java.util.ArrayList<>();
+                ZipEntry whole = z.getEntry(name);
+                if (whole != null) {
+                    parts.add(whole);
+                } else if (name.equals("system.img")) {
+                    for (int i = 0; ; i++) {
+                        ZipEntry e = z.getEntry(String.format(java.util.Locale.ROOT, "system.img.%02d", i));
+                        if (e == null) break;
+                        parts.add(e);
+                    }
+                }
+                if (!parts.isEmpty()) {
+                    found.put(name, parts);
+                    for (ZipEntry e : parts) total += Math.max(e.getSize(), 0);
+                }
             }
-            long images = sums.get("boot.img").size + sums.get("vendor.img").size + sums.get("system.img").size;
-            mTotalBytes = zipSize + images;
-            if (dir.getUsableSpace() < images + SPARE_BYTES) {
-                throw new IOException("Not enough free storage to unpack the update ("
-                        + ((images + SPARE_BYTES) / (1024 * 1024)) + " MB needed).");
+            if (found.isEmpty()) {
+                throw new IOException("The release zip has no images in it. It needs files named "
+                        + "boot.img, vendor.img and/or system.img (or system.img.00, .01, …).");
             }
-
-            extract(z, java.util.Collections.singletonList("vendor.img"), "vendor.img", sums.get("vendor.img"));
-            java.util.List<String> parts = new java.util.ArrayList<>();
-            for (int i = 0; z.getEntry(String.format(java.util.Locale.ROOT, "system.img.%02d", i)) != null; i++) {
-                parts.add(String.format(java.util.Locale.ROOT, "system.img.%02d", i));
+            mTotalBytes = zipSize + total;
+            File dir = Updates.UPDATE_DIR;
+            if (dir.getUsableSpace() < total + Updates.SYSTEM_PARTITION + Updates.VENDOR_PARTITION + SPARE_BYTES) {
+                throw new IOException("Not enough free storage to unpack the update.");
             }
-            if (parts.isEmpty()) throw new IOException("The release zip has no system image.");
-            extract(z, parts, "system.img", sums.get("system.img"));
-            extract(z, java.util.Collections.singletonList("boot.img"), "boot.img", sums.get("boot.img"));
-            if (mCancelled) return;
-
-            // The flasher writes these in order; boot must be last.
-            String job = "version " + r.version().replaceAll("\\s+", "") + "\n"
-                    + "flash vendor vendor.img " + sums.get("vendor.img").size + "\n"
-                    + "flash system system.img " + sums.get("system.img").size + "\n"
-                    + "flash boot boot.img " + sums.get("boot.img").size + "\n";
-            try (FileOutputStream out = new FileOutputStream(new File(dir, "job"))) {
-                out.write(job.getBytes(StandardCharsets.UTF_8));
-                out.getFD().sync();
+            for (java.util.Map.Entry<String, java.util.List<ZipEntry>> e : found.entrySet()) {
+                images.put(e.getKey(), extract(z, e.getValue(), e.getKey(), sums.get(e.getKey())));
+                if (mCancelled) return images;
             }
         }
         Updates.ZIP.delete();
+        return images;
     }
 
-    /** Joins the zip entries `parts` into dir/`name`, checking size and SHA-256. */
-    private void extract(ZipFile z, java.util.List<String> parts, String name, Sum want) throws Exception {
+    /**
+     * Joins zip entries into dir/`name`. Checks each entry's CRC, the SHA-256
+     * from sha256sums.txt if there is one, and the image header. Returns the size.
+     */
+    private long extract(ZipFile z, java.util.List<ZipEntry> parts, String name, Sum want) throws Exception {
         MessageDigest sha = MessageDigest.getInstance("SHA-256");
         File outFile = new File(Updates.UPDATE_DIR, name);
         long written = 0;
         byte[] buf = new byte[1024 * 1024];
         try (FileOutputStream out = new FileOutputStream(outFile)) {
-            for (String part : parts) {
-                try (InputStream in = z.getInputStream(z.getEntry(part))) {
+            for (ZipEntry part : parts) {
+                java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+                try (InputStream in = z.getInputStream(part)) {
                     int n;
                     while ((n = in.read(buf)) > 0) {
-                        if (mCancelled) return;
+                        if (mCancelled) return written;
                         out.write(buf, 0, n);
                         sha.update(buf, 0, n);
+                        crc.update(buf, 0, n);
                         written += n;
                         progress(n, "Checking the update…");
                     }
                 }
+                if (part.getCrc() != -1 && crc.getValue() != part.getCrc()) {
+                    throw new IOException(part.getName() + " in the release zip is damaged. Try again.");
+                }
             }
             out.getFD().sync();
         }
-        StringBuilder hex = new StringBuilder();
-        for (byte b : sha.digest()) hex.append(String.format(java.util.Locale.ROOT, "%02x", b));
-        if (written != want.size || !hex.toString().equals(want.sha)) {
-            throw new IOException(name + " in the release zip is damaged (checksum doesn't match). "
-                    + "Try again; if it keeps happening the release file is bad.");
+        if (want != null) {
+            StringBuilder hex = new StringBuilder();
+            for (byte b : sha.digest()) hex.append(String.format(java.util.Locale.ROOT, "%02x", b));
+            if (written != want.size || !hex.toString().equals(want.sha)) {
+                throw new IOException(name + " in the release zip is damaged (checksum doesn't match). "
+                        + "Try again; if it keeps happening the release file is bad.");
+            }
+        }
+        checkImage(outFile, name);
+        return written;
+    }
+
+    /** A boot image starts with ANDROID!; system and vendor are ext4. */
+    private static void checkImage(File f, String name) throws IOException {
+        byte[] head = new byte[2048];
+        try (InputStream in = new java.io.FileInputStream(f)) {
+            int got = 0;
+            while (got < head.length) {
+                int n = in.read(head, got, head.length - got);
+                if (n < 0) break;
+                got += n;
+            }
+            if (got < head.length) throw new IOException(name + " is too small to be an image.");
+        }
+        boolean ok = name.equals("boot.img")
+                ? new String(head, 0, 8, StandardCharsets.US_ASCII).equals("ANDROID!")
+                : (head[1080] & 0xff) == 0x53 && (head[1081] & 0xff) == 0xEF;
+        if (!ok) {
+            throw new IOException(name + " isn't a " + name.replace(".img", "")
+                    + " image. Check the files attached to the release.");
+        }
+        long limit = name.equals("system.img") ? Updates.SYSTEM_PARTITION
+                : name.equals("vendor.img") ? Updates.VENDOR_PARTITION : 32L * 1024 * 1024;
+        if (f.length() > limit) throw new IOException(name + " is bigger than its partition.");
+    }
+
+    /** The flasher's instructions (boot last), plus what the history needs. */
+    private static void writeJob(Updates.Release r, java.util.Map<String, Long> images) throws IOException {
+        StringBuilder job = new StringBuilder("version " + r.version().replaceAll("\\s+", "") + "\n");
+        for (String[] p : new String[][] {{"vendor", "vendor.img"}, {"system", "system.img"}, {"boot", "boot.img"}}) {
+            Long size = images.get(p[1]);
+            if (size != null) job.append("flash ").append(p[0]).append(' ').append(p[1]).append(' ').append(size).append('\n');
+        }
+        writeFile(new File(Updates.UPDATE_DIR, "job"), job.toString());
+        writeFile(new File(Updates.UPDATE_DIR, "meta"), "from " + Updates.installedVersion() + "\n"
+                + "tag " + r.version() + "\n");
+    }
+
+    private static void writeFile(File f, String text) throws IOException {
+        try (FileOutputStream out = new FileOutputStream(f)) {
+            out.write(text.getBytes(StandardCharsets.UTF_8));
+            out.getFD().sync();
         }
     }
 

@@ -65,11 +65,41 @@ final class Updates {
         String name;
         String notesHtml;   // GitHub's rendering of the release text
         String notesText;   // the release text as written (Markdown)
-        String url;         // first .zip asset
+        String url;         // first .zip asset, if any
         long size;
+        /** Image assets by name (boot.img, vendor.img, system.img, system.img.00…). */
+        java.util.Map<String, Asset> images = new java.util.TreeMap<>();
 
         String version() { return clean(tag); }
+
+        /** True if there's something to install: a zip, or correctly named images. */
+        boolean installable() { return url != null || !images.isEmpty(); }
+
+        /** Bytes to download. */
+        long downloadSize() {
+            if (url != null) return size;
+            long t = 0;
+            for (Asset a : images.values()) t += Math.max(a.size, 0);
+            return t;
+        }
     }
+
+    static class Asset {
+        String url;
+        long size;
+    }
+
+    /** Image names an update may carry. system.img may also come as system.img.00, .01, … */
+    static final String[] IMAGE_NAMES = {"boot.img", "vendor.img", "system.img"};
+
+    static boolean isImageName(String n) {
+        return n.equals("boot.img") || n.equals("vendor.img") || n.equals("system.img")
+                || n.matches("system\\.img\\.\\d\\d");
+    }
+
+    /** Partition sizes on onyx, for the space needed by the flasher's backup. */
+    static final long SYSTEM_PARTITION = 3221225472L;
+    static final long VENDOR_PARTITION = 234881024L;
 
     static String installedVersion() {
         return getProp(VERSION_PROP, "0");
@@ -77,7 +107,7 @@ final class Updates {
 
     /** True if the release is a newer version than the installed one and has a zip. */
     static boolean isNewer(Release r) {
-        return r != null && r.url != null && compareVersions(r.tag, installedVersion()) > 0;
+        return r != null && r.installable() && compareVersions(r.tag, installedVersion()) > 0;
     }
 
     // ------------------------------------------------------------ GitHub
@@ -106,10 +136,15 @@ final class Updates {
             if (assets != null) {
                 for (int i = 0; i < assets.length(); i++) {
                     JSONObject a = assets.getJSONObject(i);
-                    if (a.getString("name").toLowerCase().endsWith(".zip")) {
+                    String n = a.getString("name");
+                    if (n.toLowerCase().endsWith(".zip") && r.url == null) {
                         r.url = a.getString("browser_download_url");
                         r.size = a.optLong("size", -1);
-                        break;
+                    } else if (isImageName(n)) {
+                        Asset as = new Asset();
+                        as.url = a.getString("browser_download_url");
+                        as.size = a.optLong("size", -1);
+                        r.images.put(n, as);
                     }
                 }
             }
@@ -325,28 +360,45 @@ final class Updates {
         nm.notify(NOTIFICATION_ID, n);
     }
 
-    /** After a restart: reports what the flasher did and deletes the update files. */
+    /** After a restart: reports what the flasher did, adds it to the history,
+     *  and deletes the update files. */
     static void finishUpdate(Context ctx) {
-        File result = new File(UPDATE_DIR, "result");
-        String text = null;
-        try (InputStream in = new java.io.FileInputStream(result)) {
-            text = readAll(in).trim();
-        } catch (IOException e) {
-            // no result: nothing was flashed (or an install was abandoned)
-        }
+        String result = readSmall(new File(UPDATE_DIR, "result"));
+        String meta = readSmall(new File(UPDATE_DIR, "meta"));
         File log = new File(UPDATE_DIR, "flasher.log");
         if (log.exists()) log.renameTo(new File(UPDATE_DIR.getParentFile(), "last-update.log"));
-        if (text != null) {
-            if (text.startsWith("ok")) {
-                String v = text.substring(2).trim();
-                notifyResult(ctx, "LineageOS updated", "Your tablet is now on version " + v + ".");
+        if (result != null) {
+            String from = metaValue(meta, "from");
+            String tag = metaValue(meta, "tag");
+            // The version the tablet is really on now, not what the release said.
+            String now = installedVersion();
+            if (result.startsWith("ok")) {
+                History.add(ctx, from, now, tag, true, "");
+                notifyResult(ctx, "LineageOS updated", "Your tablet is now on version " + now + ".");
             } else {
+                String why = result.replaceFirst("^failed", "").trim();
+                History.add(ctx, from, now, tag, false, why);
                 notifyResult(ctx, "Update couldn't be installed",
-                        "Your tablet is still on version " + installedVersion() + ". "
-                                + text.replaceFirst("^failed", "").trim());
+                        "Nothing was changed: your tablet is still on version " + now + ". " + why);
             }
         }
         clearUpdate();
+    }
+
+    private static String readSmall(File f) {
+        try (InputStream in = new java.io.FileInputStream(f)) {
+            return readAll(in).trim();
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static String metaValue(String meta, String key) {
+        if (meta == null) return "";
+        for (String line : meta.split("\n")) {
+            if (line.startsWith(key + " ")) return line.substring(key.length() + 1).trim();
+        }
+        return "";
     }
 
     /** Deletes the download and unpacked images. */

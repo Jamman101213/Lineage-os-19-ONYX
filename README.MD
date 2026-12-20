@@ -221,18 +221,21 @@ Settings has a **Software updates** entry on its main list, just above System. T
 - The page shows the release title and its text with GitHub's formatting (headings, bold, italic, strikethrough, lists, code, links).
 - It checks by itself once the tablet is online after boot, then every 3 hours. When an update is out it shows a notification, and tapping it opens the update page.
 - **Update now** installs it without any recovery, so it works whatever recovery the tablet has (or none):
-  1. Downloads the release's first `.zip` asset, unpacks `boot.img`, `vendor.img` and `system.img` into `/data/ota_package/update`, and checks each against `sha256sums.txt` in the zip. The page shows *Installing* with a percent and a bar.
+  1. Downloads the update into `/data/ota_package/update` and checks it. The page shows *Installing* with a percent and a bar.
   2. Puts the [update flasher](#the-update-flasher) into the `boot` partition and restarts normally. The page shows *Flashing* with a spinner.
-  3. The flasher shows **FLASHING…** / **VERIFYING…** with the version, a percentage and a bar. It writes and checks vendor, system and boot, then restarts into Android. This takes about 90 seconds.
-  4. Back in Android, a notification says the update is installed (or what went wrong), and the update files are deleted. Apps and data stay.
-- It won't start below 30 % battery unless the charger is in. It needs about 4.8 GB free while it installs (the zip, plus the unpacked images).
+  3. The flasher backs up the partitions it's about to replace, writes and checks the new images, then restarts into Android. This takes about 2–3 minutes.
+  4. Back in Android, a notification says the update is installed (or what went wrong), and the update files are deleted. Apps and data stay. The notification gives the version the tablet is really on afterwards (`ro.onyx.version`), not the release tag, so a mislabelled release can't make it claim the wrong version.
+- **Update history:** the page lists every install attempt (date, versions, and the reason for any failure). It's kept in the app's own storage under `/data`, so a factory reset clears it.
+- It won't start below 30 % battery unless the charger is in. It needs about 8.5 GB free while it installs (the download, the unpacked images, and the flasher's backup of system and vendor).
 - The same zip still installs from TWRP, as in [Installing the zip](#installing-the-zip).
 
 ### Publishing an update
 
 1. Build the zip as in [Building the flashable zip](#building-the-flashable-zip), passing the new version (for example `1.1`) to `onyx-edit-images.sh`. The version inside the build must match the tag, or the tablet keeps offering the same update.
 2. On GitHub, draft a release with the tag `1.1`. The title and text show on the tablet's update page, with their Markdown formatting.
-3. Attach the zip. A single file over 2 GB can't be attached, and this zip is about 1.2 GB, so it fits.
+3. Attach the update, either way:
+   - **The zip** (as built above). A single file over 2 GB can't be attached, and this zip is about 1.2 GB, so it fits. The images inside are checked against its `sha256sums.txt`.
+   - **Plain images**, attached to the release directly. They must be named `boot.img`, `vendor.img` and `system.img`; any of them can be left out (a boot-only update is just `boot.img`). A `system.img` over 2 GB can be split into `system.img.00`, `system.img.01`, … and they're joined in order. Each image is checked before anything is written: a boot image must start with `ANDROID!`, system and vendor must be ext4, and each must fit its partition. A zip holding images named the same way also works.
 4. Publish. Tablets see it on their next check (at most 3 hours, or straight away from Settings → Software updates).
 
 Releases marked **pre-release** or **draft** aren't offered: GitHub's "latest release" skips them.
@@ -243,10 +246,15 @@ Android can't rewrite the `system` partition it's running from, and this port ha
 
 - **What it is:** the tablet's own kernel with a tiny ramdisk whose `/init` is `onyx_flasher`, a single static program (Rust, about 800 KB). It needs nothing else: no Android, no recovery, no shell. The ramdisk is stored in `/system/etc/onyx/flasher-ramdisk.gz`.
 - **Getting there:** the app sets `sys.onyx.update=prepare`. Init then runs `onyx_flasher prepare` as root, which takes the installed boot image, swaps in the flasher ramdisk, and writes the result to `boot`. The original boot image is kept twice: at the end of the `boot` partition, behind an `ONYXORIG` trailer, and as `boot.old` in the update folder. Every write is read back and checked.
-- **Flashing:** after a normal restart the flasher mounts `/data` (it must be unencrypted: the app checks `ro.crypto.state`). It reads the `job` file, then writes vendor and system, reading each partition back and comparing it byte for byte with the image. Boot goes last, so until the very end the tablet still boots into the flasher. Progress goes on the framebuffer, and a log goes to `/data/ota_package/update/flasher.log` (kept as `/data/ota_package/last-update.log`).
-- **If the power goes off part way:** `boot` still holds the flasher, so it starts again from the beginning on the next power-on.
-- **If something fails** (an image doesn't match after two writes, or the update files are missing), it shows **UPDATE FAILED**, puts the original boot image back, and restarts. After three interrupted attempts it does the same.
-- **Testing on the tablet:** `onyx_flasher selftest` rebuilds the installed boot image from its parts and checks that it comes out byte for byte the same. `onyx_flasher check` validates a staged job.
+- **Flashing:** after a normal restart the flasher mounts `/data` (it must be unencrypted: the app checks `ro.crypto.state`) and reads the `job` file. It shows **BACKING UP…** while it copies the system and vendor partitions it's about to replace to `/data`, then **FLASHING…** / **VERIFYING…** while it writes each image and reads the partition back to compare it byte for byte. Boot goes last, so until the very end the tablet still boots into the flasher. If the update has no boot image, the original one is put back at the end. Progress goes on the framebuffer, and a log goes to `/data/ota_package/update/flasher.log` (kept as `/data/ota_package/last-update.log`).
+- **If the power goes off part way:** `boot` still holds the flasher, so it starts again on the next power-on. The backup is only taken on the first attempt, so it's always the tablet as it was before the update.
+- **If something fails,** the title turns red for 3 seconds and says what happened:
+  - **FAILED**: writing or checking a partition went wrong, or three attempts were interrupted.
+  - **UPDATE FILES MISSING**: the job or an image isn't there, or `/data` can't be mounted.
+  - **UPDATE IS DAMAGED**: the files are there but wrong (a size doesn't match, an image isn't the kind its name says, or it doesn't fit its partition).
+
+  Then it shows **RESTORING…** and undoes everything: it writes the backups of system and vendor back (each checked the same way), and puts the original boot image back. **RESTORED. RESTARTING…** follows, and the tablet starts on the version it had before. If even that fails, it stays on **COULDN'T RESTORE** so the tablet can be reinstalled with fastboot or a recovery.
+- **Testing on the tablet:** `onyx_flasher selftest` rebuilds the installed boot image from its parts and checks that it comes out byte for byte the same. `onyx_flasher check` validates a staged job. A `simulate-failure <partition>` line in the job makes the flasher fail right after writing that partition, to test **RESTORING…**.
 - **Text:** the screen text is pre-rendered from Roboto (the tablet's `/system/fonts/Roboto-Regular.ttf`, a variable font; titles use weight 700) by [`tools/render-flasher-text.py`](tools/render-flasher-text.py) into [`flasher/glyphs.bin`](flasher/glyphs.bin).
 
 ### Why the app needs the platform key
