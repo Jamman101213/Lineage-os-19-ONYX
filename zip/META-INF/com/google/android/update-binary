@@ -1,0 +1,87 @@
+#!/sbin/sh
+# LineageOS 19.1 (Android 12) for the Amazon Fire HD 8 2020 (onyx)
+# TWRP installer: writes boot, system and vendor straight from the zip,
+# then checks every partition against the SHA-256 sums in the zip.
+#
+# TWRP calls: update-binary <api> <outfd> <zip>
+
+OUTFD=/proc/self/fd/$2
+ZIP="$3"
+BN=/dev/block/by-name
+SYS_CHUNK_MB=1024
+
+ui_print() { echo "ui_print $1" > "$OUTFD"; echo "ui_print" > "$OUTFD"; }
+progress() { echo "set_progress $1" > "$OUTFD"; }
+abort() { ui_print " "; ui_print "ERROR: $1"; ui_print "Install stopped. Do not reboot to system; flash again or restore a backup."; exit 1; }
+
+ui_print " "
+ui_print "LineageOS 19.1 (Android 12) for Fire HD 8 2020"
+ui_print "Ported to Android 12 by Jammantech"
+ui_print " "
+
+# Only for onyx.
+dev="$(getprop ro.product.device) $(getprop ro.build.product)"
+case "$dev" in
+    *onyx*) ;;
+    *) abort "This zip is only for the Fire HD 8 2020 (onyx). This device: $dev" ;;
+esac
+for p in boot system vendor; do
+    [ -e "$BN/$p" ] || abort "Partition $p not found"
+done
+command -v unzip >/dev/null || abort "unzip not found in this recovery"
+
+umount /system_root /system /vendor 2>/dev/null
+
+unzip -p "$ZIP" sha256sums.txt > /tmp/onyx_sums || abort "sha256sums.txt missing"
+
+# sha256sums.txt lines: <sha256> <name> <bytes> <dd bs> <dd count>
+# bs and count are precomputed because TWRP's shell does 32-bit
+# arithmetic and overflows on the 3 GiB system image.
+field() { awk -v n="$1" -v c="$2" '$2==n {print $c}' /tmp/onyx_sums; }
+
+# write_image NAME PARTITION
+write_image() {
+    ui_print "Writing $2..."
+    unzip -p "$ZIP" "$1" | dd of="$BN/$2" bs=1048576 2>/dev/null || abort "Writing $2 failed"
+}
+
+# check PARTITION NAME: hash the first <bytes> of the partition.
+# (dd, not head -c: TWRP's head fails on counts over 2 GiB.)
+check() {
+    want=$(field "$2" 1); bs=$(field "$2" 4); count=$(field "$2" 5)
+    [ -n "$want" ] && [ -n "$bs" ] && [ -n "$count" ] || abort "No checksum for $2"
+    got=$(dd if="$BN/$1" bs="$bs" count="$count" 2>/dev/null | sha256sum | awk '{print $1}')
+    [ "$got" = "$want" ] || abort "$1 check failed (got $got)"
+    ui_print "  $1: OK"
+}
+
+progress 0.02
+write_image boot.img boot
+progress 0.05
+write_image vendor.img vendor
+progress 0.10
+
+ui_print "Writing system (3 parts)..."
+i=0
+for part in $(unzip -l "$ZIP" | awk '/system\.img\.[0-9][0-9]$/ {print $4}' | sort); do
+    ui_print "  $part"
+    unzip -p "$ZIP" "$part" | dd of="$BN/system" bs=1048576 seek=$((i * SYS_CHUNK_MB)) 2>/dev/null \
+        || abort "Writing system part $part failed"
+    i=$((i + 1))
+    progress "0.$((10 + i * 25))"
+done
+[ "$i" -gt 0 ] || abort "No system image parts in the zip"
+sync
+
+ui_print " "
+ui_print "Checking what was written..."
+check boot boot.img
+check vendor vendor.img
+check system system.img
+progress 1.0
+
+ui_print " "
+ui_print "Done."
+ui_print "Coming from another ROM or Fire OS? Wipe Data first."
+ui_print " "
+exit 0
