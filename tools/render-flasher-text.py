@@ -21,23 +21,29 @@ from PIL import Image, ImageDraw, ImageFont
 TITLE = 44          # bold, all caps
 NOTE = 25
 PERCENT = 120
-SMALL = 22          # version line, all caps
 
 # key: (text, size, weight, letter spacing in px)
 MESSAGES = {
     "preparing": ("GETTING READY\u2026", TITLE, 700, 3),
+    "backing_up": ("BACKING UP\u2026", TITLE, 700, 3),
     "flashing": ("FLASHING\u2026", TITLE, 700, 3),
     "verifying": ("VERIFYING\u2026", TITLE, 700, 3),
     "restarting": ("DONE. RESTARTING\u2026", TITLE, 700, 3),
-    "failed": ("UPDATE FAILED", TITLE, 700, 3),
-    "restoring": ("RESTORING OLD VERSION\u2026", TITLE, 700, 3),
+    # Errors (red), shown for 3 seconds before RESTORING.
+    "failed": ("FAILED", TITLE, 700, 3),
+    "missing": ("UPDATE FILES MISSING", TITLE, 700, 3),
+    "damaged": ("UPDATE IS DAMAGED", TITLE, 700, 3),
+    "restoring": ("RESTORING\u2026", TITLE, 700, 3),
+    "restored": ("RESTORED. RESTARTING\u2026", TITLE, 700, 3),
+    "restore_failed": ("COULDN'T RESTORE", TITLE, 700, 3),
     "note_keep_on": ("Installing a LineageOS update. Don't turn off your tablet.", NOTE, 400, 0),
-    "note_error": ("Your tablet will restart in a moment.", NOTE, 400, 0),
+    "note_error": ("The update didn't install. Nothing has been lost.", NOTE, 400, 0),
+    "note_restoring": ("Putting your tablet back the way it was. Don't turn it off.", NOTE, 400, 0),
+    "note_restored": ("Your tablet is back on the version it had before.", NOTE, 400, 0),
+    "note_restore_failed": ("Reinstall LineageOS with fastboot or a recovery.", NOTE, 400, 0),
 }
-# Single characters: "c" + char for the percentage, "s" + char for the
-# version line under the title (drawn letter by letter, so any version fits).
+# Single characters ("c" + char) for the percentage.
 PERCENT_CHARS = "0123456789%"
-SMALL_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_+ "
 
 
 def load(font_path, size, weight):
@@ -73,8 +79,6 @@ def main(font_path, out):
         entries.append((key, render(font_path, text, size, weight, spacing)))
     for c in PERCENT_CHARS:
         entries.append(("c" + c, render(font_path, c, PERCENT, 300)))
-    for c in SMALL_CHARS:
-        entries.append(("s" + c, render(font_path, c, SMALL, 500, 2)))
     blob = bytearray(b"OGLY" + struct.pack("<H", len(entries)))
     for key, (w, h, data) in entries:
         k = key.encode()

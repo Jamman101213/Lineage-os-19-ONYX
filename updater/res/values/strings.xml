@@ -4,6 +4,7 @@
     <string name="tile_summary">Check for LineageOS updates</string>
     <string name="navigate_up">Navigate up</string>
     <string name="whats_new">What\'s new</string>
+    <string name="history">Update history</string>
     <string name="channel_name">System updates</string>
     <string name="channel_description">Tells you when a new version of LineageOS is ready to install</string>
 </resources>

@@ -127,6 +127,22 @@
                 android:textIsSelectable="false"
                 android:textSize="16sp"
                 android:visibility="gone" />
+
+            <!-- Update history (stored under /data, cleared by a factory reset) -->
+            <TextView
+                android:id="@+id/history_label"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="40dp"
+                android:text="@string/history"
+                android:textColor="?android:attr/colorAccent"
+                android:textSize="14sp" />
+
+            <LinearLayout
+                android:id="@+id/history_list"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
         </LinearLayout>
     </ScrollView>
 

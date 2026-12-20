@@ -66,8 +66,9 @@ pub struct Screen {
     h: usize,
     buf: Vec<u32>,
     glyphs: HashMap<&'static str, Glyph>,
-    last: Option<(String, i32)>,
-    version: String,
+    last: Option<(String, i32, bool, &'static str)>,
+    red: bool,
+    note: &'static str,
 }
 
 fn load_glyphs() -> HashMap<&'static str, Glyph> {
@@ -132,7 +133,7 @@ impl Screen {
         let fb = open_fb();
         if fb.is_some() { backlight_on(); }
         let (w, h) = match &fb { Some(f) => (f.var.xres as usize, f.var.yres as usize), None => (800, 1280) };
-        Screen { fb, w, h, buf: vec![BG; w * h], glyphs: load_glyphs(), last: None, version: String::new() }
+        Screen { fb, w, h, buf: vec![BG; w * h], glyphs: load_glyphs(), last: None, red: false, note: "note_keep_on" }
     }
 
     /// True if there's a framebuffer to draw on, with its size.
@@ -143,10 +144,11 @@ impl Screen {
         }
     }
 
-    /// Small all-caps line under the title, e.g. "VERSION 1.1".
-    pub fn set_version(&mut self, v: &str) {
-        self.version = if v.is_empty() { String::new() } else { format!("VERSION {}", v.to_uppercase()) };
-        self.last = None;
+    /// Title colour (red for errors) and the note at the bottom, kept for
+    /// the following show() calls.
+    pub fn style(&mut self, red: bool, note: &'static str) {
+        self.red = red;
+        self.note = note;
     }
 
     fn fill_rect(&mut self, x: i64, y: i64, w: i64, h: i64, color: u32) {
@@ -188,9 +190,11 @@ impl Screen {
     }
 
     /// Draws the page: `title` is a glyph key ("flashing", "verifying", ...),
-    /// `percent` 0-100 or -1 for none. Skips redraws that would look the same.
-    pub fn show(&mut self, title: &str, percent: i32, error: bool) {
-        let state = (title.to_string(), percent);
+    /// `percent` 0-100 or -1 for none, in the current style. Skips redraws
+    /// that would look the same.
+    pub fn show(&mut self, title: &str, percent: i32) {
+        let (error, note) = (self.red, self.note);
+        let state = (title.to_string(), percent, error, note);
         if self.last.as_ref() == Some(&state) { return; }
         self.last = Some(state);
 
@@ -198,21 +202,11 @@ impl Screen {
         self.buf.iter_mut().for_each(|p| *p = BG);
         let title_y = h * 37 / 100;
         self.centered(title, title_y, if error { ERROR } else { TEXT });
-        if !self.version.is_empty() {
-            let keys: Vec<String> = self.version.chars().map(|c| format!("s{}", c)).collect();
-            let total: i64 = keys.iter().map(|k| self.width_of(k)).sum();
-            let mut x = (w - total) / 2;
-            let y = title_y + self.glyphs.get(title).map(|g| g.h as i64).unwrap_or(50) + h / 160;
-            for k in &keys {
-                x += self.blit(k, x, y, DIM);
-            }
-        }
-
         if percent >= 0 {
             let text = format!("{}%", percent.min(100));
             let total: i64 = text.chars().map(|c| self.width_of(&format!("c{}", c))).sum();
             let mut x = (w - total) / 2;
-            let y = title_y + h * 9 / 100;
+            let y = title_y + h * 7 / 100;
             for c in text.chars() {
                 x += self.blit(&format!("c{}", c), x, y, TEXT);
             }
@@ -223,7 +217,6 @@ impl Screen {
             self.fill_rect(bx, by, bar_w, bar_h, TRACK);
             self.fill_rect(bx, by, bar_w * percent.min(100) as i64 / 100, bar_h, ACCENT);
         }
-        let note = if error { "note_error" } else { "note_keep_on" };
         self.centered(note, h * 88 / 100, DIM);
         self.present();
     }
