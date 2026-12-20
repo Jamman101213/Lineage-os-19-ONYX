@@ -31,6 +31,8 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Date;
+import java.security.MessageDigest;
+import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
@@ -39,15 +41,14 @@ import java.util.zip.ZipFile;
  * version than ro.onyx.version, offers "Update now".
  *
  * Installing: a running Android can't overwrite its own system partition, so
- * the download is handed to TWRP with an OpenRecoveryScript
- * (/cache/recovery/openrecoveryscript). TWRP installs the zip without any
- * input and restarts into Android.
+ * the images are written by the update flasher (flasher/ in the repo) after a
+ * restart. No recovery is involved. See the comment above startInstall().
  */
 public class UpdateActivity extends Activity {
 
     static final String TAG = Updates.TAG;
     static final int MIN_BATTERY = 30;
-    static final long SPARE_BYTES = 200L * 1024 * 1024;
+    static final long SPARE_BYTES = 300L * 1024 * 1024;
 
     private final Handler mUi = new Handler(Looper.getMainLooper());
     private TextView mHeadline, mDetail, mPercent, mNotesLabel, mNotes;
@@ -222,6 +223,14 @@ public class UpdateActivity extends Activity {
     }
 
     // ---------------------------------------------------------------- install
+    //
+    // 1. Download the release zip (Installing, percent).
+    // 2. Unpack boot, vendor and system to /data/ota_package/update and check
+    //    each against sha256sums.txt in the zip (Installing, percent).
+    // 3. Ask root (init service onyx_update_prepare) to put the flasher into
+    //    the boot partition (Flashing, spinner), then restart normally.
+    // 4. The flasher writes and verifies the partitions with its own progress
+    //    screen and restarts into the new version. No recovery is used.
 
     private void startInstall(Updates.Release r) {
         // Safety checks before anything is downloaded.
@@ -234,16 +243,21 @@ public class UpdateActivity extends Activity {
                     + "%. Charge it to at least " + MIN_BATTERY + "% or plug in the charger.");
             return;
         }
-        File dir = Updates.PACKAGE.getParentFile();
-        if (r.size > 0 && dir.getUsableSpace() < r.size + SPARE_BYTES) {
-            showError("Not enough storage", "The update needs "
-                    + ((r.size + SPARE_BYTES) / (1024 * 1024)) + " MB free.");
+        if ("encrypted".equals(Updates.getProp("ro.crypto.state", ""))) {
+            showError("Can't update this tablet", "Its storage is encrypted, and the installer "
+                    + "can't read encrypted storage. Install the zip with a recovery instead.");
+            return;
+        }
+        long need = Math.max(r.size, 0) + Updates.IMAGES_ESTIMATE + SPARE_BYTES;
+        if (Updates.ZIP.getParentFile().getUsableSpace() < need) {
+            showError("Not enough storage", "The update needs " + (need / (1024 * 1024))
+                    + " MB free while it installs.");
             return;
         }
 
         setBusy(true);
         mCancelled = false;
-        installing(0);
+        installing(0, "Downloading the update. Keep the tablet on Wi-Fi.");
         button(mSecondary, "Cancel", () -> {
             mCancelled = true;
             setBusy(false);
@@ -251,28 +265,32 @@ public class UpdateActivity extends Activity {
         });
         new Thread(() -> {
             PowerManager.WakeLock wl = getSystemService(PowerManager.class)
-                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, TAG + ":download");
+                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, TAG + ":install");
             wl.acquire(60 * 60 * 1000L);
             try {
-                download(r);
+                Updates.clearUpdate();
+                long zipSize = download(r);
                 if (mCancelled) {
-                    Updates.PARTIAL.delete();
+                    Updates.clearUpdate();
                     return;
                 }
-                mUi.post(this::flashing);
-                checkPackage();
-                writeScript();
+                unpack(r, zipSize);
+                if (mCancelled) {
+                    Updates.clearUpdate();
+                    return;
+                }
+                mUi.post(() -> {
+                    button(mSecondary, null, null);
+                    flashing();
+                });
+                prepareFlasher();
                 Updates.cancelNotification(this);
-                Thread.sleep(3000);           // let "Flashing" show before the restart
-                // "recovery-update", not "recovery": Android shows a
-                // "Factory data reset" box for a plain restart to recovery.
-                // Nothing is wiped either way; TWRP only runs the install line.
-                getSystemService(PowerManager.class).reboot("recovery-update");   // PowerManager.REBOOT_RECOVERY_UPDATE (hidden API)
+                Thread.sleep(2500);           // let "Flashing" show before the restart
+                // A normal restart: the boot partition now starts the flasher.
+                getSystemService(PowerManager.class).reboot(null);
             } catch (Exception e) {
                 Log.w(TAG, "install failed", e);
-                Updates.PARTIAL.delete();
-                Updates.PACKAGE.delete();
-                Updates.SCRIPT.delete();
+                Updates.clearUpdate();
                 mUi.post(() -> {
                     if (!isDestroyed()) showError("The update couldn't be installed", e.getMessage());
                 });
@@ -282,9 +300,9 @@ public class UpdateActivity extends Activity {
         }, "onyx-install").start();
     }
 
-    private void installing(int percent) {
+    private void installing(int percent, String what) {
         mHeadline.setText("Installing");
-        mDetail.setText("Downloading the update. Keep the tablet on Wi-Fi.");
+        mDetail.setText(what);
         mDetail.setVisibility(View.VISIBLE);
         spinner(false);
         mProgressBox.setVisibility(View.VISIBLE);
@@ -294,15 +312,29 @@ public class UpdateActivity extends Activity {
     }
 
     private void flashing() {
-        // Can't be measured from here: TWRP does the writing after the restart.
-        state("Flashing", "Your tablet will restart and finish installing on its own. "
-                + "This takes a few minutes. Don't turn it off.");
+        // Can't be measured from here: the flasher does the writing after the
+        // restart, with its own progress screen.
+        state("Flashing", "Your tablet will restart and install the update on its own, "
+                + "with a progress screen. This takes about 3 minutes. Don't turn it off.");
         spinner(true);
     }
 
-    private void download(Updates.Release r) throws Exception {
-        Updates.PACKAGE.delete();
-        Updates.PARTIAL.delete();
+    /** Shared progress for download + unpack, so one bar fills once. */
+    private long mDoneBytes, mTotalBytes;
+    private int mLastPercent = -1;
+
+    private void progress(long add, String what) {
+        mDoneBytes += add;
+        if (mTotalBytes <= 0) return;
+        int p = (int) Math.min(100, mDoneBytes * 100 / mTotalBytes);
+        if (p != mLastPercent) {
+            mLastPercent = p;
+            mUi.post(() -> { if (!mCancelled && !isDestroyed()) installing(p, what); });
+        }
+    }
+
+    /** Downloads the zip; returns its size. */
+    private long download(Updates.Release r) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(r.url).openConnection();
         c.setInstanceFollowRedirects(true);
         c.setConnectTimeout(20000);
@@ -312,51 +344,142 @@ public class UpdateActivity extends Activity {
             int code = c.getResponseCode();
             if (code != 200) throw new IOException("Download failed: HTTP " + code);
             long total = r.size > 0 ? r.size : c.getContentLengthLong();
+            // Unpacking writes about IMAGES_ESTIMATE more; the real figure
+            // replaces the estimate once sha256sums.txt has been read.
+            mDoneBytes = 0;
+            mLastPercent = -1;
+            mTotalBytes = total + Updates.IMAGES_ESTIMATE;
             long done = 0;
-            int lastPercent = -1;
             try (InputStream in = c.getInputStream();
                  OutputStream out = new FileOutputStream(Updates.PARTIAL)) {
                 byte[] buf = new byte[256 * 1024];
                 int n;
                 while ((n = in.read(buf)) > 0) {
-                    if (mCancelled) return;
+                    if (mCancelled) return done;
                     out.write(buf, 0, n);
                     done += n;
-                    if (total > 0) {
-                        int p = (int) Math.min(100, done * 100 / total);
-                        if (p != lastPercent) {
-                            lastPercent = p;
-                            mUi.post(() -> { if (!mCancelled && !isDestroyed()) installing(p); });
-                        }
-                    }
+                    progress(n, "Downloading the update. Keep the tablet on Wi-Fi.");
                 }
             }
             if (total > 0 && done != total) {
                 throw new IOException("Download incomplete (" + done + " of " + total + " bytes)");
             }
-            if (!Updates.PARTIAL.renameTo(Updates.PACKAGE)) throw new IOException("Couldn't save the update");
-            Updates.PACKAGE.setReadable(true, false);
+            if (!Updates.PARTIAL.renameTo(Updates.ZIP)) throw new IOException("Couldn't save the update");
+            return done;
         } finally {
             c.disconnect();
         }
     }
 
-    /** The zip must be an onyx install zip from this project. */
-    private static void checkPackage() throws IOException {
-        try (ZipFile z = new ZipFile(Updates.PACKAGE)) {
-            if (z.getEntry("META-INF/com/google/android/update-binary") == null
-                    || z.getEntry("sha256sums.txt") == null
-                    || z.getEntry("boot.img") == null) {
+    /** One line of sha256sums.txt: "<sha256>  <name>  <bytes>  <bs>  <count>". */
+    private static class Sum {
+        String sha;
+        long size;
+    }
+
+    /**
+     * Unpacks boot.img, vendor.img and system.img (from its 1 GiB parts) into
+     * the update folder, checking each against sha256sums.txt, then writes the
+     * job file for the flasher and deletes the zip.
+     */
+    private void unpack(Updates.Release r, long zipSize) throws Exception {
+        File dir = Updates.UPDATE_DIR;
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Couldn't create " + dir);
+        try (ZipFile z = new ZipFile(Updates.ZIP)) {
+            ZipEntry sumsEntry = z.getEntry("sha256sums.txt");
+            if (sumsEntry == null || z.getEntry("boot.img") == null || z.getEntry("vendor.img") == null) {
                 throw new IOException("The release zip isn't a LineageOS onyx install zip.");
             }
+            java.util.Map<String, Sum> sums = new java.util.HashMap<>();
+            String text = Updates.readAll(z.getInputStream(sumsEntry));
+            for (String line : text.split("\n")) {
+                String[] f = line.trim().split("\\s+");
+                if (f.length >= 3) {
+                    Sum s = new Sum();
+                    s.sha = f[0].toLowerCase();
+                    s.size = Long.parseLong(f[2]);
+                    sums.put(f[1], s);
+                }
+            }
+            for (String name : new String[] {"boot.img", "vendor.img", "system.img"}) {
+                if (!sums.containsKey(name)) throw new IOException("sha256sums.txt has no line for " + name);
+            }
+            long images = sums.get("boot.img").size + sums.get("vendor.img").size + sums.get("system.img").size;
+            mTotalBytes = zipSize + images;
+            if (dir.getUsableSpace() < images + SPARE_BYTES) {
+                throw new IOException("Not enough free storage to unpack the update ("
+                        + ((images + SPARE_BYTES) / (1024 * 1024)) + " MB needed).");
+            }
+
+            extract(z, java.util.Collections.singletonList("vendor.img"), "vendor.img", sums.get("vendor.img"));
+            java.util.List<String> parts = new java.util.ArrayList<>();
+            for (int i = 0; z.getEntry(String.format(java.util.Locale.ROOT, "system.img.%02d", i)) != null; i++) {
+                parts.add(String.format(java.util.Locale.ROOT, "system.img.%02d", i));
+            }
+            if (parts.isEmpty()) throw new IOException("The release zip has no system image.");
+            extract(z, parts, "system.img", sums.get("system.img"));
+            extract(z, java.util.Collections.singletonList("boot.img"), "boot.img", sums.get("boot.img"));
+            if (mCancelled) return;
+
+            // The flasher writes these in order; boot must be last.
+            String job = "version " + r.version().replaceAll("\\s+", "") + "\n"
+                    + "flash vendor vendor.img " + sums.get("vendor.img").size + "\n"
+                    + "flash system system.img " + sums.get("system.img").size + "\n"
+                    + "flash boot boot.img " + sums.get("boot.img").size + "\n";
+            try (FileOutputStream out = new FileOutputStream(new File(dir, "job"))) {
+                out.write(job.getBytes(StandardCharsets.UTF_8));
+                out.getFD().sync();
+            }
+        }
+        Updates.ZIP.delete();
+    }
+
+    /** Joins the zip entries `parts` into dir/`name`, checking size and SHA-256. */
+    private void extract(ZipFile z, java.util.List<String> parts, String name, Sum want) throws Exception {
+        MessageDigest sha = MessageDigest.getInstance("SHA-256");
+        File outFile = new File(Updates.UPDATE_DIR, name);
+        long written = 0;
+        byte[] buf = new byte[1024 * 1024];
+        try (FileOutputStream out = new FileOutputStream(outFile)) {
+            for (String part : parts) {
+                try (InputStream in = z.getInputStream(z.getEntry(part))) {
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        if (mCancelled) return;
+                        out.write(buf, 0, n);
+                        sha.update(buf, 0, n);
+                        written += n;
+                        progress(n, "Checking the update…");
+                    }
+                }
+            }
+            out.getFD().sync();
+        }
+        StringBuilder hex = new StringBuilder();
+        for (byte b : sha.digest()) hex.append(String.format(java.util.Locale.ROOT, "%02x", b));
+        if (written != want.size || !hex.toString().equals(want.sha)) {
+            throw new IOException(name + " in the release zip is damaged (checksum doesn't match). "
+                    + "Try again; if it keeps happening the release file is bad.");
         }
     }
 
-    /** Tells TWRP to install the package on its next start, then restart. */
-    private static void writeScript() throws IOException {
-        try (OutputStream out = new FileOutputStream(Updates.SCRIPT)) {
-            out.write(("install " + Updates.PACKAGE.getAbsolutePath() + "\n")
-                    .getBytes(StandardCharsets.UTF_8));
+    /**
+     * Has init's root service put the flasher into the boot partition, and
+     * waits for its answer in sys.onyx.update.status.
+     */
+    private static void prepareFlasher() throws Exception {
+        Updates.setProp("sys.onyx.update.status", "waiting");
+        Updates.setProp("sys.onyx.update", "idle");
+        Updates.setProp("sys.onyx.update", "prepare");
+        long until = System.currentTimeMillis() + 120_000;
+        while (System.currentTimeMillis() < until) {
+            String st = Updates.getProp("sys.onyx.update.status", "");
+            if (st.equals("ready")) return;
+            if (st.startsWith("error")) {
+                throw new IOException("Couldn't set up the installer: " + st.substring(5).trim());
+            }
+            Thread.sleep(500);
         }
+        throw new IOException("The installer didn't answer. Restart the tablet and try again.");
     }
 }
