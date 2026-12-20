@@ -60,9 +60,9 @@ The GSI boots to the LineageOS setup wizard in about 45 seconds. Tested with `li
 | Touch | Driver loads (`goodix-ts`, full 800×1280 range) |
 | Wi-Fi | Works (scans 2.4 and 5 GHz) |
 | Bluetooth | Turns on |
-| Audio | Audio HAL and audioserver run; playback not tested yet |
+| Audio | Works (tap sounds heard on the device) |
 | Sensors, keymaster, gatekeeper, health, lights | HALs run |
-| Camera | **Fails**: 0 cameras. The MediaTek `camerahalserver` runs unlabeled (`u:r:init:s0`) and never registers its camera provider, and the kernel logs `No imgsensor alive`. |
+| Camera | **Fails**: 0 cameras, and the Camera app crashes. The MediaTek `camerahalserver` runs unlabeled (`u:r:init:s0`) and never registers its camera provider, and the kernel logs `No imgsensor alive`. |
 | SELinux | Permissive (as in the 18.1 build) |
 
 ### Things that broke the boot
