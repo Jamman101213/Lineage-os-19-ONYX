@@ -1,6 +1,6 @@
 # LineageOS 19 (Android 12) for the Amazon Fire HD 8 (2020)
 
-> **Work in progress.** There is no Android 12 build to download yet. The current status is below.
+> **Work in progress.** The first flashable build (`lineage-19.1-20261220-UNOFFICIAL-onyx.zip`) installs and boots from TWRP. It isn't published for download yet.
 
 An unofficial port of LineageOS 19 (Android 12) to the Amazon Fire HD 8 and HD 8 Plus, 10th generation (2020). The device codename is **onyx**.
 
@@ -28,9 +28,10 @@ An unofficial port of LineageOS 19 (Android 12) to the Amazon Fire HD 8 and HD 8
 | Pick an arm64 Android 12 / LineageOS 19 GSI that fits in 2.9 GB | Done |
 | Test flash: GSI on the onyx 18.1 boot and vendor | Done: boots to setup |
 | Hardware check: display, touch, Wi-Fi, audio, camera | Done: all work (camera with a vendor fix) |
-| Fixes, then a proper LineageOS 19 onyx device tree | Next |
+| Fixes built into a TWRP-flashable zip (no source build) | Done: installs and boots |
+| SELinux labels for the vendor services, enforcing mode | Not started |
 
-The plan is to run a LineageOS 19 GSI on the onyx 18.1 kernel and vendor first, then move to a proper device tree built from the 18.1 tree.
+This port doesn't build Android from source (that needs about 300 GB). It takes the LineageOS 19.1 GSI, the onyx 18.1 kernel and vendor, builds the fixes into those images, and packs them into one zip you flash in TWRP. See [Building the flashable zip](#building-the-flashable-zip).
 
 ## GSI
 
@@ -63,7 +64,7 @@ The GSI boots to the LineageOS setup wizard in about 45 seconds. Tested with `li
 | Audio | Works (tap sounds heard on the device) |
 | Sensors, keymaster, gatekeeper, health, lights | HALs run |
 | Camera | Works (rear and front, both `gc2375h`; live preview in the Camera app) after the [power manifest fix](#camera-fix) |
-| Recents | No live app preview after the [onyx tweaks](#after-the-first-boot-onyx-tweaks): the last app stops when Recents opens |
+| Recents | No live app preview with the [patched launcher](#building-the-flashable-zip): the last app stops when Recents opens |
 | SELinux | Permissive (as in the 18.1 build) |
 
 ### Things that broke the boot
@@ -110,9 +111,9 @@ adb reboot
 
 This hacked fastboot doesn't support `fastboot boot`, so every test needs a real flash.
 
-### After the first boot: onyx tweaks
+### Older method: tweaks on a running GSI
 
-[`tools/onyx-gsi-tweaks.sh`](tools/onyx-gsi-tweaks.sh) applies everything the GSI needs on onyx in one run. It's safe to run more than once.
+The [zip](#installing-the-zip) replaces this method. It's kept for reference. [`tools/onyx-gsi-tweaks.sh`](tools/onyx-gsi-tweaks.sh) applies everything the GSI needs on onyx in one run. It's safe to run more than once.
 
 | Change | Why |
 |---|---|
@@ -144,6 +145,65 @@ adb reboot
 `zipalign` and `apksigner` come with the Android SDK build-tools. The testkey is in the AOSP source under `build/target/product/security/`.
 
 After a fresh install it also helps to compile the apps once: `adb shell cmd package bg-dexopt-job`.
+
+## Installing the zip
+
+You need an unlocked tablet with TWRP (see [Recovery](#recovery)). Back up first (see [Back up before you flash](#back-up-before-you-flash)).
+
+1. Copy `lineage-19.1-20261220-UNOFFICIAL-onyx.zip` to the tablet and boot into TWRP.
+2. Coming from Fire OS or any other ROM: **Wipe → Format Data** or a factory reset. Updating this same build: no wipe needed.
+3. **Install** the zip. It writes `boot`, `vendor` and `system`, checks all three against SHA-256 sums in the zip, and stops if anything doesn't match.
+4. Reboot. The first boot takes about a minute.
+
+The zip refuses to install on anything that isn't onyx. It doesn't touch `lk`, `tee1`/`tee2`, `recovery` or the per-device partitions.
+
+## Building the flashable zip
+
+The zip is built from images, not from source. Inputs:
+
+| Input | From |
+|---|---|
+| `lineage-19.1-20250606-UNOFFICIAL-arm64_bvN.img` | [Andy Yan's GSI](#gsi), unpacked from `.img.gz` |
+| `boot.img` | the LineageOS 18.1 onyx 20261205 zip (stock, no Magisk) |
+| `vendor.img` | the same 18.1 zip: `vendor.new.dat.br` → brotli → sdat2img |
+| patched `TrebuchetQuickStep.apk` | [`tools/patch-trebuchet-livetile.py`](tools/patch-trebuchet-livetile.py), signed with the AOSP testkey |
+
+Editing ext4 images needs Android 12's `e2fsck`, so the images are edited on a tablet that's running this port (rooted debugging on). The work directory needs about 4 GB free on `/data`.
+
+```
+adb root
+adb shell mkdir -p /data/onyx_build
+adb push lineage-19.1-20250606-UNOFFICIAL-arm64_bvN.img /data/onyx_build/system.img
+adb push vendor.img /data/onyx_build/vendor.img
+adb push TrebuchetQuickStep.apk /data/onyx_build/
+adb push tools/onyx-edit-images.sh /data/onyx_build/
+
+# Grow system to the 3 GiB partition and drop shared_blocks so it can be edited
+adb shell "cd /data/onyx_build && truncate -s 3221225472 system.img && resize2fs system.img && e2fsck -fy -E unshare_blocks system.img"
+
+# Build the fixes in
+adb shell sh /data/onyx_build/onyx-edit-images.sh /data/onyx_build
+
+adb pull /data/onyx_build/system.img
+adb pull /data/onyx_build/vendor.img
+python tools/make-zip.py boot.img system.img vendor.img lineage-19.1-20261220-UNOFFICIAL-onyx.zip
+```
+
+[`tools/onyx-edit-images.sh`](tools/onyx-edit-images.sh) builds in:
+
+| Change | Where |
+|---|---|
+| Model "Fire HD 8 (2020)", brand and manufacturer "Amazon" | system, system_ext and product `build.prop` |
+| LineageOS version `19.1-20261220-UNOFFICIAL-onyx`, build date 2026-12-20 | system and product `build.prop` |
+| Build number ending in "Ported to Android 12 by Jammantech" (last line of About tablet) | system `build.prop` |
+| Trebuchet without the Quickstep live tile (prebuilt `oat/` removed) | system_ext |
+| First-boot defaults: colour saturation 1.0, animations 0.5×, applied once | `/system/etc/init/onyx.rc` and `/system/etc/onyx/firstboot.sh` |
+| Camera fix (power@1.2 manifest fragment) | vendor `etc/vintf/manifest/` |
+| App heaps 8m / 128m / 256m for 2 GB of RAM | vendor `build.prop` |
+
+[`tools/make-zip.py`](tools/make-zip.py) packs the images with the installer in [`zip/`](zip/META-INF/com/google/android/update-binary). System goes in as 1 GiB parts, so the zip doesn't need ZIP64. The installer runs under TWRP's busybox, which has two limits that shaped it:
+- `head -c` fails on counts over 2 GiB, so it checks partitions with `dd`.
+- The shell does 32-bit arithmetic, so the `dd` block counts are precomputed in `sha256sums.txt`.
 
 ## Recovery
 
