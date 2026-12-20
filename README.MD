@@ -25,12 +25,73 @@ An unofficial port of LineageOS 19 (Android 12) to the Amazon Fire HD 8 and HD 8
 | Unlock and device check (Treble, VNDK, partition map) | Done |
 | Back up the device-specific partitions | Done |
 | Recovery check (TWRP over adb, root, access to `system`) | Done |
-| Pick an arm64 Android 12 / LineageOS 19 GSI that fits in 2.9 GB | Next |
-| Test flash: GSI on the onyx 18.1 boot and vendor | Not started |
-| Hardware check: display, touch, Wi-Fi, audio, camera | Not started |
-| Fixes, then a proper LineageOS 19 onyx device tree | Not started |
+| Pick an arm64 Android 12 / LineageOS 19 GSI that fits in 2.9 GB | Done |
+| Test flash: GSI on the onyx 18.1 boot and vendor | Done: boots to setup |
+| Hardware check: display, touch, Wi-Fi, audio, camera | Done: camera fails, see below |
+| Fixes, then a proper LineageOS 19 onyx device tree | Next |
 
 The plan is to run a LineageOS 19 GSI on the onyx 18.1 kernel and vendor first, then move to a proper device tree built from the 18.1 tree.
+
+## GSI
+
+The first test build is a LineageOS 19.1 GSI by Andy Yan: `lineage-19.1-20250606-UNOFFICIAL-arm64_bvN.img.gz`, from the [lineage-19.x folder on SourceForge](https://sourceforge.net/projects/andyyan-gsi/files/lineage-19.x/).
+
+Why this one:
+- **arm64:** onyx has a 64-bit userspace (`arm64-v8a`).
+- **b (system-as-root):** onyx launched with Android 9, so `system` is mounted as `/`. The "b" images work on A-only system-as-root devices like this one.
+- **v and N:** vanilla (no Google apps) and no superuser, which keeps the test simple.
+- **Not vndklite:** the onyx 18.1 vendor ships a full VNDK 30.
+
+| Image | Unpacked size | Space left in `system` (3,072 MiB) |
+|---|---|---|
+| arm64_bvN (chosen) | 2,022 MiB | 1,050 MiB |
+| arm64_bgN-signed (with Google apps) | 2,754 MiB | 318 MiB |
+
+## Test results (GSI on onyx)
+
+The GSI boots to the LineageOS setup wizard in about 45 seconds. Tested with `lineage-19.1-20250606-UNOFFICIAL-arm64_bvN` on:
+- the `boot.img` from the LineageOS 18.1 onyx 20261205 build (kernel 4.14.357), without Magisk
+- the `vendor` from that same build
+
+| Feature | Result |
+|---|---|
+| Boot | Works |
+| Display | Works (800×1280, 213 dpi) |
+| Touch | Driver loads (`goodix-ts`, full 800×1280 range) |
+| Wi-Fi | Works (scans 2.4 and 5 GHz) |
+| Bluetooth | Turns on |
+| Audio | Audio HAL and audioserver run; playback not tested yet |
+| Sensors, keymaster, gatekeeper, health, lights | HALs run |
+| Camera | **Fails**: 0 cameras. The MediaTek `camerahalserver` runs unlabeled (`u:r:init:s0`) and never registers its camera provider, and the kernel logs `No imgsensor alive`. |
+| SELinux | Permissive (as in the 18.1 build) |
+
+### Things that broke the boot
+
+| Problem | Symptom | Fix |
+|---|---|---|
+| Magisk-patched or Fire OS `boot` | Kernel panic. Init can't load (`library "libc++.so" not found`), then the tablet drops into fastboot | Flash the stock `boot.img` from the 18.1 zip |
+| Fire OS `vendor` (sepolicy 28.0.0) | `InitFatalReboot` because `secilc` can't open `mapping/28.0.0.cil`, then a reboot to recovery | Use the LineageOS 18.1 vendor |
+| `boot` and `vendor` from different 18.1 builds | Boots, but Wi-Fi is dead: kernel modules don't load (`vermagic` 4.14.336 vs 4.14.357) | Take `boot` and `vendor` from the same 18.1 build |
+
+To get a raw vendor image from the 18.1 zip, decompress `vendor.new.dat.br` with brotli, then rebuild the image from it with `vendor.transfer.list` (sdat2img).
+
+### Flashing the GSI
+
+From hacked fastboot (`fastboot flash system` splits the 2 GB image into 128 MB chunks automatically):
+
+```
+fastboot flash system lineage-19.1-20250606-UNOFFICIAL-arm64_bvN.img
+fastboot oem reboot-recovery
+```
+
+Then in TWRP, wipe data and cache. This keeps internal storage:
+
+```
+adb shell "twrp wipe data; twrp wipe cache"
+adb reboot
+```
+
+This hacked fastboot doesn't support `fastboot boot`, so every test needs a real flash.
 
 ## Recovery
 
