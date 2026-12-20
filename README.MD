@@ -63,6 +63,7 @@ The GSI boots to the LineageOS setup wizard in about 45 seconds. Tested with `li
 | Audio | Works (tap sounds heard on the device) |
 | Sensors, keymaster, gatekeeper, health, lights | HALs run |
 | Camera | Works (rear and front, both `gc2375h`; live preview in the Camera app) after the [power manifest fix](#camera-fix) |
+| Recents | No live app preview after the [onyx tweaks](#after-the-first-boot-onyx-tweaks): the last app stops when Recents opens |
 | SELinux | Permissive (as in the 18.1 build) |
 
 ### Things that broke the boot
@@ -108,6 +109,41 @@ adb reboot
 ```
 
 This hacked fastboot doesn't support `fastboot boot`, so every test needs a real flash.
+
+### After the first boot: onyx tweaks
+
+[`tools/onyx-gsi-tweaks.sh`](tools/onyx-gsi-tweaks.sh) applies everything the GSI needs on onyx in one run. It's safe to run more than once.
+
+| Change | Why |
+|---|---|
+| Camera fix (power manifest fragment) | See [Camera fix](#camera-fix) |
+| Model "Fire HD 8 (2020)", brand and manufacturer "Amazon" | The GSI shows "Phh-Treble vanilla" |
+| LineageOS version `19.1-20261220-UNOFFICIAL-onyx`, build date 2026-12-20 | The GSI shows its own build (`arm64_bvN`, 2025-06-06) |
+| Build number ends with "Ported to Android 12 by Jammantech" | Port credit, on the last line of Settings → About tablet |
+| App heaps 8m / 128m / 256m (were 16m / 192m / 512m) | Phone values let one app push everything else out of the 2 GB of RAM |
+| `persist.sys.sf.color_saturation` 1.0 (was 1.1) | Anything other than 1.0 makes SurfaceFlinger compose every frame on the GPU |
+| Animations at 0.5× | Less rendering work, and the UI feels faster |
+| Trebuchet without the Quickstep live tile | Otherwise the last app (e.g. the camera preview) keeps running inside Recents |
+
+The GSI's `system` image uses the ext4 `shared_blocks` feature, so the kernel only mounts it read-only. The script therefore puts every property in a marked block at the end of `/vendor/build.prop`: on Android 12, vendor props override the system ones.
+
+**Launcher.** Trebuchet reads its debug-flag overrides only on `eng` builds, so the live tile can't be turned off with a setting. [`tools/patch-trebuchet-livetile.py`](tools/patch-trebuchet-livetile.py) changes the flag's default in the APK, which is then re-signed with the public AOSP testkey (same signature as the original). Android rejects it as an app update, so the script bind-mounts it over the system copy from an init script on `vendor`. The APK is stored in `/data/onyx`, so a data wipe brings back the stock launcher.
+
+```
+adb root
+adb pull /system/system_ext/priv-app/TrebuchetQuickStep/TrebuchetQuickStep.apk stock.apk
+python tools/patch-trebuchet-livetile.py stock.apk unsigned.apk
+zipalign -f -p 4 unsigned.apk aligned.apk
+apksigner sign --key testkey.pk8 --cert testkey.x509.pem --out TrebuchetQuickStep.apk aligned.apk
+adb push TrebuchetQuickStep.apk /data/local/tmp/
+adb push tools/onyx-gsi-tweaks.sh /data/local/tmp/
+adb shell sh /data/local/tmp/onyx-gsi-tweaks.sh
+adb reboot
+```
+
+`zipalign` and `apksigner` come with the Android SDK build-tools. The testkey is in the AOSP source under `build/target/product/security/`.
+
+After a fresh install it also helps to compile the apps once: `adb shell cmd package bg-dexopt-job`.
 
 ## Recovery
 
