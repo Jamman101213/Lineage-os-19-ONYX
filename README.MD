@@ -27,7 +27,7 @@ An unofficial port of LineageOS 19 (Android 12) to the Amazon Fire HD 8 and HD 8
 | Recovery check (TWRP over adb, root, access to `system`) | Done |
 | Pick an arm64 Android 12 / LineageOS 19 GSI that fits in 2.9 GB | Done |
 | Test flash: GSI on the onyx 18.1 boot and vendor | Done: boots to setup |
-| Hardware check: display, touch, Wi-Fi, audio, camera | Done: camera fails, see below |
+| Hardware check: display, touch, Wi-Fi, audio, camera | Done: all work (camera with a vendor fix) |
 | Fixes, then a proper LineageOS 19 onyx device tree | Next |
 
 The plan is to run a LineageOS 19 GSI on the onyx 18.1 kernel and vendor first, then move to a proper device tree built from the 18.1 tree.
@@ -62,7 +62,7 @@ The GSI boots to the LineageOS setup wizard in about 45 seconds. Tested with `li
 | Bluetooth | Turns on |
 | Audio | Works (tap sounds heard on the device) |
 | Sensors, keymaster, gatekeeper, health, lights | HALs run |
-| Camera | **Fails**: 0 cameras, and the Camera app crashes. The MediaTek `camerahalserver` runs unlabeled (`u:r:init:s0`) and never registers its camera provider, and the kernel logs `No imgsensor alive`. |
+| Camera | Works (rear and front, both `gc2375h`; live preview in the Camera app) after the [power manifest fix](#camera-fix) |
 | SELinux | Permissive (as in the 18.1 build) |
 
 ### Things that broke the boot
@@ -72,6 +72,22 @@ The GSI boots to the LineageOS setup wizard in about 45 seconds. Tested with `li
 | Magisk-patched or Fire OS `boot` | Kernel panic. Init can't load (`library "libc++.so" not found`), then the tablet drops into fastboot | Flash the stock `boot.img` from the 18.1 zip |
 | Fire OS `vendor` (sepolicy 28.0.0) | `InitFatalReboot` because `secilc` can't open `mapping/28.0.0.cil`, then a reboot to recovery | Use the LineageOS 18.1 vendor |
 | `boot` and `vendor` from different 18.1 builds | Boots, but Wi-Fi is dead: kernel modules don't load (`vermagic` 4.14.336 vs 4.14.357) | Take `boot` and `vendor` from the same 18.1 build |
+
+### Camera fix
+
+Without this fix, Android sees 0 cameras and the Camera app crashes. Android 12's `hwservicemanager` won't register MediaTek's `vendor.mediatek.hardware.power@2.0::IPower` unless its parent interface, `android.hardware.power@1.2::IPower`, is in the VINTF manifest. Without that registration the power stub exits, and `camerahalserver` waits for it forever without registering the camera provider.
+
+The fix is to add [`vendor/etc/vintf/manifest/onyx_power_superclass.xml`](vendor/etc/vintf/manifest/onyx_power_superclass.xml) to the `vendor` partition. With root adb:
+
+```
+adb root
+adb shell mount -o remount,rw /vendor
+adb push vendor/etc/vintf/manifest/onyx_power_superclass.xml /vendor/etc/vintf/manifest/
+adb shell "chmod 644 /vendor/etc/vintf/manifest/onyx_power_superclass.xml; chcon u:object_r:vendor_configs_file:s0 /vendor/etc/vintf/manifest/onyx_power_superclass.xml"
+adb reboot
+```
+
+Some vendor services, including the power stub and `camerahalserver`, have no SELinux domain under Android 12. They run as `u:r:init:s0`, which works only because SELinux is permissive. A proper device tree needs to label them.
 
 To get a raw vendor image from the 18.1 zip, decompress `vendor.new.dat.br` with brotli, then rebuild the image from it with `vendor.transfer.list` (sdat2img).
 
