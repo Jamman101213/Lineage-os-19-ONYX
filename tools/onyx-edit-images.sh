@@ -18,6 +18,8 @@
 #   TrebuchetQuickStep.apk     launcher with the live tile off
 #                              (tools/patch-trebuchet-livetile.py)
 #   OnyxUpdater.apk            the "Software updates" app (tools/build-updater.sh)
+#   onyx_flasher               the update flasher (tools/build-flasher.sh)
+#   flasher-ramdisk.gz         the ramdisk that boots it (tools/build-flasher.sh)
 
 set -e
 W="$1"
@@ -94,6 +96,16 @@ chmod 755 $S/app/OnyxUpdater
 chmod 644 $S/app/OnyxUpdater/OnyxUpdater.apk
 chcon -R u:object_r:system_file:s0 $S/app/OnyxUpdater
 
+# ---- system: update flasher -------------------------------------------------
+# onyx_flasher prepare (run by init as root when the updater app asks) puts
+# the flasher into the boot partition; the ramdisk is what it boots.
+cat onyx_flasher > $S/bin/onyx_flasher
+chmod 755 $S/bin/onyx_flasher
+chcon u:object_r:system_file:s0 $S/bin/onyx_flasher
+mkdir -p $S/etc/onyx
+cat flasher-ramdisk.gz > $S/etc/onyx/flasher-ramdisk.gz
+chmod 644 $S/etc/onyx/flasher-ramdisk.gz
+
 # ---- system: one-time defaults on first boot -------------------------------
 mkdir -p $S/etc/onyx
 cat > $S/etc/onyx/firstboot.sh <<'EOF'
@@ -118,10 +130,21 @@ service onyx_firstboot /system/bin/sh /system/etc/onyx/firstboot.sh
 
 on property:sys.boot_completed=1
     start onyx_firstboot
+
+# Software updates: puts the update flasher into the boot partition.
+service onyx_update_prepare /system/bin/onyx_flasher prepare
+    user root
+    group root
+    seclabel u:r:su:s0
+    oneshot
+    disabled
+
+on property:sys.onyx.update=prepare
+    start onyx_update_prepare
 EOF
 chmod 755 $S/etc/onyx
 chmod 644 $S/etc/onyx/firstboot.sh $S/etc/init/onyx.rc
-chcon u:object_r:system_file:s0 $S/etc/onyx $S/etc/onyx/firstboot.sh $S/etc/init/onyx.rc
+chcon u:object_r:system_file:s0 $S/etc/onyx $S/etc/onyx/firstboot.sh $S/etc/onyx/flasher-ramdisk.gz $S/etc/init/onyx.rc
 
 # ---- vendor: camera fix and app heaps ---------------------------------------
 cat > ven/etc/vintf/manifest/onyx_power_superclass.xml <<'EOF'

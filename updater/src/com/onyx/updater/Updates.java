@@ -41,9 +41,14 @@ final class Updates {
     /** Installed version, set in /system/build.prop by the image build. */
     static final String VERSION_PROP = "ro.onyx.version";
 
-    static final File PACKAGE = new File("/data/ota_package/onyx-update.zip");
+    /** The downloaded release zip (deleted once unpacked). */
+    static final File ZIP = new File("/data/ota_package/onyx-update.zip");
     static final File PARTIAL = new File("/data/ota_package/onyx-update.zip.part");
-    static final File SCRIPT = new File("/cache/recovery/openrecoveryscript");
+    /** Unpacked images, the job file, and the flasher's result and log. */
+    static final File UPDATE_DIR = new File("/data/ota_package/update");
+    /** Space for the unpacked images before their real size is known. */
+    static final long IMAGES_ESTIMATE = 3500L * 1024 * 1024;
+    static final int RESULT_NOTIFICATION_ID = 2;
 
     static final int JOB_PERIODIC = 1;
     static final int JOB_BOOT = 2;
@@ -283,7 +288,7 @@ final class Updates {
 
     /** Runs a check and shows or clears the notification. Call off the main thread. */
     static void backgroundCheck(Context ctx) {
-        if (PARTIAL.exists() || SCRIPT.exists()) return;   // an install is under way
+        if (PARTIAL.exists() || ZIP.exists() || new File(UPDATE_DIR, "job").exists()) return;   // an install is under way
         try {
             Release r = fetchLatest();
             if (isNewer(r)) {
@@ -320,6 +325,58 @@ final class Updates {
         nm.notify(NOTIFICATION_ID, n);
     }
 
+    /** After a restart: reports what the flasher did and deletes the update files. */
+    static void finishUpdate(Context ctx) {
+        File result = new File(UPDATE_DIR, "result");
+        String text = null;
+        try (InputStream in = new java.io.FileInputStream(result)) {
+            text = readAll(in).trim();
+        } catch (IOException e) {
+            // no result: nothing was flashed (or an install was abandoned)
+        }
+        File log = new File(UPDATE_DIR, "flasher.log");
+        if (log.exists()) log.renameTo(new File(UPDATE_DIR.getParentFile(), "last-update.log"));
+        if (text != null) {
+            if (text.startsWith("ok")) {
+                String v = text.substring(2).trim();
+                notifyResult(ctx, "LineageOS updated", "Your tablet is now on version " + v + ".");
+            } else {
+                notifyResult(ctx, "Update couldn't be installed",
+                        "Your tablet is still on version " + installedVersion() + ". "
+                                + text.replaceFirst("^failed", "").trim());
+            }
+        }
+        clearUpdate();
+    }
+
+    /** Deletes the download and unpacked images. */
+    static void clearUpdate() {
+        PARTIAL.delete();
+        ZIP.delete();
+        File[] files = UPDATE_DIR.listFiles();
+        if (files != null) for (File f : files) f.delete();
+        UPDATE_DIR.delete();
+    }
+
+    private static void notifyResult(Context ctx, String title, String text) {
+        NotificationManager nm = ctx.getSystemService(NotificationManager.class);
+        NotificationChannel ch = new NotificationChannel(CHANNEL,
+                ctx.getString(R.string.channel_name), NotificationManager.IMPORTANCE_DEFAULT);
+        ch.setDescription(ctx.getString(R.string.channel_description));
+        nm.createNotificationChannel(ch);
+        PendingIntent pi = PendingIntent.getActivity(ctx, 1,
+                new Intent(ctx, UpdateActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        nm.notify(RESULT_NOTIFICATION_ID, new Notification.Builder(ctx, CHANNEL)
+                .setSmallIcon(R.drawable.ic_system_update)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setStyle(new Notification.BigTextStyle().bigText(text))
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .build());
+    }
+
     static void cancelNotification(Context ctx) {
         ctx.getSystemService(NotificationManager.class).cancel(NOTIFICATION_ID);
     }
@@ -351,6 +408,11 @@ final class Updates {
         String t = tag == null ? "" : tag.trim();
         if (t.startsWith("v") || t.startsWith("V")) t = t.substring(1);
         return t;
+    }
+
+    static void setProp(String key, String value) throws Exception {
+        Class<?> sp = Class.forName("android.os.SystemProperties");
+        sp.getMethod("set", String.class, String.class).invoke(null, key, value);
     }
 
     static String getProp(String key, String def) {

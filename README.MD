@@ -29,7 +29,7 @@ An unofficial port of LineageOS 19 (Android 12) to the Amazon Fire HD 8 and HD 8
 | Test flash: GSI on the onyx 18.1 boot and vendor | Done: boots to setup |
 | Hardware check: display, touch, Wi-Fi, audio, camera | Done: all work (camera with a vendor fix) |
 | Fixes built into a TWRP-flashable zip (no source build) | Done: installs and boots |
-| Software updates from GitHub releases, installed from Settings | Done |
+| Software updates from GitHub releases, installed from Settings with our own flasher (no recovery needed) | Done |
 | SELinux labels for the vendor services, enforcing mode | Not started |
 
 This port doesn't build Android from source (that needs about 300 GB). It takes the LineageOS 19.1 GSI, the onyx 18.1 kernel and vendor, builds the fixes into those images, and packs them into one zip you flash in TWRP. See [Building the flashable zip](#building-the-flashable-zip).
@@ -169,6 +169,7 @@ The zip is built from images, not from source. Inputs:
 | `vendor.img` | the same 18.1 zip: `vendor.new.dat.br` → brotli → sdat2img |
 | patched `TrebuchetQuickStep.apk` | [`tools/patch-trebuchet-livetile.py`](tools/patch-trebuchet-livetile.py), signed with the AOSP testkey |
 | `OnyxUpdater.apk` | [`tools/build-updater.sh`](tools/build-updater.sh), signed with the AOSP platform key (see [Software updates](#software-updates)) |
+| `onyx_flasher`, `flasher-ramdisk.gz` | [`tools/build-flasher.sh`](tools/build-flasher.sh) (Rust, `aarch64-unknown-linux-musl` target; see [The update flasher](#the-update-flasher)) |
 
 Editing ext4 images needs Android 12's `e2fsck`, so the images are edited on a tablet that's running this port (rooted debugging on). The work directory needs about 4 GB free on `/data`.
 
@@ -179,6 +180,7 @@ adb push lineage-19.1-20250606-UNOFFICIAL-arm64_bvN.img /data/onyx_build/system.
 adb push vendor.img /data/onyx_build/vendor.img
 adb push TrebuchetQuickStep.apk /data/onyx_build/
 adb push OnyxUpdater.apk /data/onyx_build/
+adb push onyx_flasher flasher-ramdisk.gz /data/onyx_build/
 adb push tools/onyx-edit-images.sh /data/onyx_build/
 
 # Grow system to the 3 GiB partition and drop shared_blocks so it can be edited
@@ -202,6 +204,7 @@ python tools/make-zip.py boot.img system.img vendor.img lineage-19.1-20261220-UN
 | Build number ending in "Ported to Android 12 by Jammantech" (last line of About tablet) | system `build.prop` |
 | Trebuchet without the Quickstep live tile (prebuilt `oat/` removed) | system_ext |
 | "Software updates" app, and `ro.onyx.version` (the version it compares release tags against) | `/system/app/OnyxUpdater`, system `build.prop` |
+| Update flasher, its ramdisk, and the root service that installs it (`onyx_update_prepare`) | `/system/bin/onyx_flasher`, `/system/etc/onyx/flasher-ramdisk.gz`, `/system/etc/init/onyx.rc` |
 | First-boot defaults: colour saturation 1.0, animations 0.5×, applied once | `/system/etc/init/onyx.rc` and `/system/etc/onyx/firstboot.sh` |
 | Camera fix (power@1.2 manifest fragment) | vendor `etc/vintf/manifest/` |
 | App heaps 8m / 128m / 256m for 2 GB of RAM | vendor `build.prop` |
@@ -217,8 +220,13 @@ Settings has a **Software updates** entry on its main list, just above System. T
 - It reads the [latest release](https://github.com/Jamman101213/Lineage-os-19-ONYX/releases/latest) of this repository. If the release tag is a higher version than the installed `ro.onyx.version`, it offers the update. Tags compare as numbers, part by part: `1.1` > `1.0`, `1.10` > `1.9`, `v1.1` is the same as `1.1`, `1` is the same as `1.0`.
 - The page shows the release title and its text with GitHub's formatting (headings, bold, italic, strikethrough, lists, code, links).
 - It checks by itself once the tablet is online after boot, then every 3 hours. When an update is out it shows a notification, and tapping it opens the update page.
-- **Update now** downloads the release's first `.zip` asset to `/data/ota_package` (page shows *Installing* with a percent and a bar). Then it writes a TWRP script to `/cache/recovery/openrecoveryscript` and restarts into recovery (page shows *Flashing* with a spinner). TWRP installs the zip with no input and restarts into Android. Apps and data stay.
-- It won't start below 30 % battery unless the charger is in, or without enough free space. After the update it deletes the downloaded zip.
+- **Update now** installs it without any recovery, so it works whatever recovery the tablet has (or none):
+  1. Downloads the release's first `.zip` asset, unpacks `boot.img`, `vendor.img` and `system.img` into `/data/ota_package/update`, and checks each against `sha256sums.txt` in the zip. The page shows *Installing* with a percent and a bar.
+  2. Puts the [update flasher](#the-update-flasher) into the `boot` partition and restarts normally. The page shows *Flashing* with a spinner.
+  3. The flasher shows **FLASHING…** / **VERIFYING…** with the version, a percentage and a bar. It writes and checks vendor, system and boot, then restarts into Android. This takes about 90 seconds.
+  4. Back in Android, a notification says the update is installed (or what went wrong), and the update files are deleted. Apps and data stay.
+- It won't start below 30 % battery unless the charger is in. It needs about 4.8 GB free while it installs (the zip, plus the unpacked images).
+- The same zip still installs from TWRP, as in [Installing the zip](#installing-the-zip).
 
 ### Publishing an update
 
@@ -229,11 +237,23 @@ Settings has a **Software updates** entry on its main list, just above System. T
 
 Releases marked **pre-release** or **draft** aren't offered: GitHub's "latest release" skips them.
 
-### Why it needs the platform key and TWRP
+### The update flasher
 
-- Android can't rewrite the `system` partition it's running from, and this port has no A/B slots or `update_engine`. So the install itself happens in TWRP, which must be the installed recovery.
-- To write the TWRP script and restart into recovery, the app runs as the system user. That needs it signed with the same key as the GSI's framework: the public AOSP platform test key (certificate SHA-256 `c8a2e9bc…1192ab8`, from `build/target/product/security/platform.*` in the Android source).
-- To test against a different release feed: `adb shell setprop persist.sys.onyx.updater.api <URL of a releases/latest-style JSON>`. Set it to an empty value to go back to this repository.
+Android can't rewrite the `system` partition it's running from, and this port has no A/B slots or `update_engine`. Relying on a recovery would break for anyone with a different recovery, so updates are installed by a small flasher of our own instead. The source is in [`flasher/`](flasher/).
+
+- **What it is:** the tablet's own kernel with a tiny ramdisk whose `/init` is `onyx_flasher`, a single static program (Rust, about 800 KB). It needs nothing else: no Android, no recovery, no shell. The ramdisk is stored in `/system/etc/onyx/flasher-ramdisk.gz`.
+- **Getting there:** the app sets `sys.onyx.update=prepare`. Init then runs `onyx_flasher prepare` as root, which takes the installed boot image, swaps in the flasher ramdisk, and writes the result to `boot`. The original boot image is kept twice: at the end of the `boot` partition, behind an `ONYXORIG` trailer, and as `boot.old` in the update folder. Every write is read back and checked.
+- **Flashing:** after a normal restart the flasher mounts `/data` (it must be unencrypted: the app checks `ro.crypto.state`). It reads the `job` file, then writes vendor and system, reading each partition back and comparing it byte for byte with the image. Boot goes last, so until the very end the tablet still boots into the flasher. Progress goes on the framebuffer, and a log goes to `/data/ota_package/update/flasher.log` (kept as `/data/ota_package/last-update.log`).
+- **If the power goes off part way:** `boot` still holds the flasher, so it starts again from the beginning on the next power-on.
+- **If something fails** (an image doesn't match after two writes, or the update files are missing), it shows **UPDATE FAILED**, puts the original boot image back, and restarts. After three interrupted attempts it does the same.
+- **Testing on the tablet:** `onyx_flasher selftest` rebuilds the installed boot image from its parts and checks that it comes out byte for byte the same. `onyx_flasher check` validates a staged job.
+- **Text:** the screen text is pre-rendered from Roboto (the tablet's `/system/fonts/Roboto-Regular.ttf`, a variable font; titles use weight 700) by [`tools/render-flasher-text.py`](tools/render-flasher-text.py) into [`flasher/glyphs.bin`](flasher/glyphs.bin).
+
+### Why the app needs the platform key
+
+The app runs as the system user, so it can set the `sys.onyx.update` property and restart the tablet. That needs it signed with the same key as the GSI's framework: the public AOSP platform test key (certificate SHA-256 `c8a2e9bc…1192ab8`, from `build/target/product/security/platform.*` in the Android source).
+
+To test against a different release feed: `adb shell setprop persist.sys.onyx.updater.api <URL of a releases/latest-style JSON>`. Set it to an empty value to go back to this repository.
 
 ## Recovery
 
