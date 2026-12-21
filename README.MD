@@ -1,6 +1,6 @@
 # LineageOS 19 (Android 12) for the Amazon Fire HD 8 (2020)
 
-> **Work in progress.** The first flashable build (`lineage-19.1-20261220-UNOFFICIAL-onyx.zip`) installs and boots from TWRP. It isn't published for download yet.
+> **Beta. There may be bugs! OTA updates avalaible which will patch bugs safely.**
 
 An unofficial port of LineageOS 19 (Android 12) to the Amazon Fire HD 8 and HD 8 Plus, 10th generation (2020). The device codename is **onyx**.
 
